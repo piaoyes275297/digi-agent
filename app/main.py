@@ -46,8 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     if not winapi.single_instance():
         log.info("已有实例在跑，把窗口叫到前面")
         _name = Config().get("agent_name", "") or DEFAULT_AGENT_NAME
-        if not winapi.bring_existing_to_front(f"{_name} · DIGI OS"):
-            winapi.bring_existing_to_front("DIGI OS")
+        if not winapi.bring_existing_to_front(f"{_name} · DIGI Agent"):
+            winapi.bring_existing_to_front("DIGI Agent")
         return 0
 
     cfg = Config()

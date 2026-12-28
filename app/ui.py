@@ -1,4 +1,4 @@
-"""界面：科室数智中枢 DIGI OS —— 科幻 HUD / 沉浸剧本双风格。
+"""界面：科室数智中枢 DIGI Agent —— 科幻 HUD / 沉浸剧本双风格。
 
 中央一颗动态脑图（BrainOrb）兼作状态灯；左侧是资料库/待办/台账实时读数；
 对话区支持文本、工具日志与「产出文件卡片」（点击直接打开 docx）。
@@ -355,7 +355,7 @@ class AgentApp:
                           if "Segoe MDL2 Assets" in fams else None)
         self._style_combo()
 
-        root.title(f"{self.agent_name} · DIGI OS")
+        root.title(f"{self.agent_name} · DIGI Agent")
         self._set_icon()
         self._place_window()
         root.configure(bg=BG)
@@ -512,7 +512,7 @@ class AgentApp:
 
         self.hud.create_text(22, 20, text=self.agent_name, anchor="nw", fill=TEXT,
                              font=self.font_title, tags=("name",))
-        self.hud.create_text(24, 46, text=_sp("DIGI OS · 数字员工"), anchor="nw",
+        self.hud.create_text(24, 46, text=_sp("DIGI Agent · 数字员工"), anchor="nw",
                              fill=CYAN_DEEP, font=self.font_tiny, tags=("sys",))
         # 左侧实时读数
         self.hud.create_text(24, 78, text=_sp("ARCHIVE 资料库"), anchor="nw", fill=DIM, font=self.font_tiny, tags=("l1",))
@@ -1426,7 +1426,7 @@ class AgentApp:
             except Exception:
                 pass
             self.brain.set_memory()
-            self.root.title(f"{self.agent_name} · DIGI OS")
+            self.root.title(f"{self.agent_name} · DIGI Agent")
             try:
                 self.hud.itemconfigure("name", text=self.agent_name)
             except Exception:
