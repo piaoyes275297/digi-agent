@@ -162,7 +162,7 @@ version: 1.0.0
 **用户侧**
 
 - **启动自动检查**：界面起来约 3 秒后，后台查 GitHub 仓库 `piaoyes275297/digi-agent` 的最新 Release（tag + zip 资产 + 更新说明），没有 Release 就查根目录 `VERSION` 文件；比本机 `app\version.py` 里的 `VERSION` 新，就判定有新版本。
-- **下载与校验**：更新包下到 `data\updates\`，检查路径穿越、文件数（≤1500）与解压体积（≤200 MB），解压到 `data\updates\stage\`，写 `pending.json` 标记「重启后生效」；更新包里必须有 `app/main.py` 与 `run.py`。
+- **下载与校验**：更新包下到 `data\updates\`，检查路径穿越、文件数（≤1500）与解压体积（≤200 MB），解压到 `data\updates\stage\`，写 `pending.json` 标记「重启后生效」；更新包里必须有 `app/main.py` 与 `run.py`。github.com 直链连不上时会自动改走 api.github.com 的资产接口下载。
 - **自动重启（默认开）**：空闲时（不在思考、说话、录音）自动重启——先写一个等待旧进程退出的助手脚本，再拉起 `run.py`；`run.py` 启动时先把 `stage` 里的程序文件拷回程序目录，旧文件备份到 `data\updates\backup-<旧版本>\`，全部成功才算完成，中途失败自动回滚并丢弃暂存（避免反复重启）。`data/`、`output/`、`.git/`、`.venv/`、`__pycache__/` 及用户自己的文件都不会被覆盖。
 - **只提示不下载**：设置 → 更新里取消勾选「自动更新」（`update.auto = false`），启动检查只提示「发现新版本」，等你点「检查更新」或对我说「立即更新」。
 - **对话指令**：「检查更新 / 有没有新版本 / 现在是什么版本」「立即更新 / 重启更新 / 升级到最新版」。

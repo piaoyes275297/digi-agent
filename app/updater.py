@@ -172,10 +172,11 @@ def _fetch(url: str, timeout: float = TIMEOUT, max_bytes: int = 2 * 1024 * 1024,
     return data
 
 
-def download_file(url: str, dest: Path, timeout: float = DOWNLOAD_TIMEOUT, progress=None) -> Path:
+def download_file(url: str, dest: Path, timeout: float = DOWNLOAD_TIMEOUT, progress=None,
+                  headers: dict | None = None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers=_headers())
+    req = urllib.request.Request(url, headers=_headers(headers))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as f:
             total = int(resp.headers.get("Content-Length") or 0)
@@ -222,7 +223,7 @@ def check_update(cfg, timeout: float = TIMEOUT) -> dict:
     s = settings(cfg)
     repo, branch, mirror = s["repo"], s["branch"], s["mirror"]
     out = {"ok": False, "current": cur, "latest": cur, "has_update": False,
-           "notes": "", "url": "", "source": "", "error": "", "repo": repo}
+           "notes": "", "url": "", "api_url": "", "source": "", "error": "", "repo": repo}
     errors: list[str] = []
     candidates: list[dict] = []
 
@@ -233,15 +234,18 @@ def check_update(cfg, timeout: float = TIMEOUT) -> dict:
         tag = str(data.get("tag_name") or "").strip()
         if tag.lower() != "latest" and parse_version(tag) > (0, 0, 0, 0):
             asset = ""
+            api_asset = ""
             for a in data.get("assets") or []:
                 name = str(a.get("name") or "")
                 if name.lower().endswith(".zip") and a.get("browser_download_url"):
                     asset = str(a["browser_download_url"])
+                    api_asset = str(a.get("url") or "")
                     break
             candidates.append({
                 "latest": tag.lstrip("vV"),
                 "notes": str(data.get("body") or "")[:1500],
                 "url": _mirrored(asset, mirror) if asset else _remote_zip_url(repo, branch, mirror),
+                "api_url": api_asset,
                 "source": "release" if asset else "release-archive",
             })
     except Exception as e:  # noqa: BLE001
@@ -273,7 +277,8 @@ def check_update(cfg, timeout: float = TIMEOUT) -> dict:
 
     # 版本号大的优先；一样大时优先 Release（有说明、有资产包）
     pick = max(candidates, key=lambda c: parse_version(c["latest"]))
-    out.update(ok=True, latest=pick["latest"], notes=pick["notes"], url=pick["url"], source=pick["source"])
+    out.update(ok=True, latest=pick["latest"], notes=pick["notes"], url=pick["url"],
+               api_url=pick.get("api_url", ""), source=pick["source"])
     out["has_update"] = is_newer(pick["latest"], cur)
     return out
 
@@ -376,7 +381,19 @@ def prepare_update(cfg, info: dict | None = None) -> dict:
     declared = str(info.get("latest") or "").strip()
     zpath = UPDATE_DIR / f"digi-agent-{declared}.zip"
     _log(f"发现新版本 v{declared}（来源 {info.get('source') or '?'}），开始下载：{url}")
-    download_file(url, zpath)
+    api_url = str(info.get("api_url") or "")
+    try:
+        download_file(url, zpath, timeout=20)
+    except Exception as e1:  # noqa: BLE001
+        if api_url and api_url != url:
+            # github.com 直链连不上（国内常见）时，改走 api.github.com 的资产接口
+            _log(f"直链下载失败（{e1}），改用 API 资产地址重试：{api_url}")
+            try:
+                download_file(api_url, zpath, headers={"Accept": "application/octet-stream"})
+            except Exception as e2:  # noqa: BLE001
+                raise UpdateError(f"下载更新包失败：{e1}；改用 API 地址也失败：{e2}") from e2
+        else:
+            raise UpdateError(f"下载更新包失败：{e1}") from e1
     _validate_zip(zpath)
     _extract_update(zpath, UPDATE_DIR / "_work")
     new_ver = _version_in_stage()
