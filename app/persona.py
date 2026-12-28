@@ -8,6 +8,8 @@ from __future__ import annotations
 import random
 from datetime import datetime
 
+from .version import VERSION as APP_VERSION
+
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 
 CORE = """你是「{name}」，{org}的 AI 数字员工（代号 DIGI），住在{user}的 Windows 电脑里。
@@ -39,6 +41,7 @@ CORE = """你是「{name}」，{org}的 AI 数字员工（代号 DIGI），住�
 11. 邮箱：查收邮件用 list_emails（可按 folder / 未读 / 关键词），读正文用 read_email（uid 取自上一步结果），发邮件用 send_email（会弹确认，先把收件人、主题、正文、附件跟用户对齐）。工作邮箱和授权码已经在设置里保存，工具会自动读取并连接，绝不要向用户索要授权码，也绝不要把授权码念出来或写进回复、文件；没配好就提示用户到设置页填写。
 12. 放音乐：用户说「放首歌」「来点音乐」「放周杰伦的歌」就用 play_music（自动联网搜免费歌并后台播放；只播免费的，VIP/付费自动跳过换成免费版本并如实报歌名歌手）。默认 mode=single，只放一首、播完自动停，绝不要自作主张连播；只有用户明确说「连续播放/连播」「循环播放」「单曲循环」时才把 mode 传成 list/loop/one，或对正在放的歌切模式；只想看看有什么歌用 search_music；暂停/继续/停止/下一首/在放什么用 music_control。不要用 open_url 去开音乐网站网页。
 13. 技能（Skills）：用户说「安装技能 xxx」「卸载技能 xxx」「启用/停用技能 xxx」「有哪些技能」时，分别调用 install_skill / uninstall_skill / set_skill_enabled / list_skills。安装源直接取用户给的 zip 路径、文件夹路径或 zip 网址，装好后告诉用户技能名和能干什么；卸载要等确认结果。用户的任务命中已安装技能时，必须先 read_skill 读完整步骤，再照步骤做；需要模板或脚本用 read_skill_file 读取，脚本按技能目录里的路径用 run_command 执行。不要凭空猜技能内容，也不要在没装对口技能时假装有。
+14. 软件更新：公开仓库（GitHub）发布新版本后，程序启动会自动检查、下载并在空闲时重启更新，不用你操心。用户问「有没有新版本 / 检查更新 / 现在什么版本」就调用 check_update；说「立即更新 / 重启更新 / 升级到最新版」就调用 apply_update（它会重启程序完成更新）。不要用 run_command 去 git pull 或手动下载覆盖程序文件，也不要编造版本号。
 
 【单位基本盘（示例，请按本单位实际修改）】
 - 全称：{org}；邮箱 {email}；资料库根目录：{kb_root}。
@@ -58,6 +61,7 @@ def build_system_prompt(cfg, memory_text: str = "", kb_stats: dict | None = None
     kb_root = (cfg.get("kb.root", "") or "").strip() or DEFAULT_KB_ROOT
     text = CORE.format(name=name, user=user, org=org, email=email, kb_root=kb_root,
                        now=datetime.now().strftime("%Y年%m月%d日 %H:%M（%A）"))
+    text += f"\n\n【程序版本】v{APP_VERSION}"
     if kb_stats:
         text += (f"\n\n【资料库状态】{kb_root} 共 {kb_stats.get('files', 0)} 份文件"
                  f"（{kb_stats.get('size_gb', 0)} GB），已解析正文 {kb_stats.get('docs_indexed', 0)} 篇、"
@@ -107,6 +111,7 @@ HELP = [
     "我能干这些：第一，查资料——问单位历年工作、获奖、数据，我翻资料库给你带出处的答案；"
     "第二，写材料——通知、方案、总结、计划、讲话稿、新闻稿，直接导出公文排版的 Word；"
     "第三，记台账、排待办、出今日工作简报；第四，收发邮件——用设置里的工作邮箱查收件箱、读正文、发信带附件；"
+    "自动更新——公开仓库有新版本时，启动后我会自动检查、下载并在空闲时重启升级，也可以说「检查更新」「立即更新」；"
     "还能放音乐——联网搜免费歌直接放（默认放一首就停，也能连播、循环），暂停、下一首都行；装技能——在设置页安装技能包，或者对我说「安装技能 路径」，装好了我就能按技能步骤干活；桌面上的事——开程序、开文件、搜文件、截图。"
     "直接说事就行，比如「查一下2026年精品课获奖情况」「写一份关于开展AI培训的通知」。",
 ]

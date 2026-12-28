@@ -6,6 +6,13 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+try:  # 上次下载好的新版本：进界面之前静默换上
+    from app import updater
+
+    updater.apply_pending()
+except Exception:
+    pass
+
 from app.main import main  # noqa: E402
 
 if __name__ == "__main__":

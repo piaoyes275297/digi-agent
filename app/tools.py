@@ -144,6 +144,10 @@ SCHEMA: list[dict] = [
     _fn("set_skill_enabled", "启用或停用已安装的技能。停用后不再出现在提示词里，但文件保留，随时可再启用。",
         {"name": {"type": "string", "description": "技能 id 或名称"},
          "enabled": {"type": "boolean", "description": "true 启用，false 停用"}}, ["name", "enabled"]),
+    # ---------------- 自动更新 ----------------
+    _fn("check_update", "检查公开仓库里有没有新版本（返回当前版本、最新版本、更新说明）。"
+                        "有新版本时会自动下载并暂存，重启后生效。用户问「有没有新版本 / 检查更新 / 现在是什么版本」时用。", {}),
+    _fn("apply_update", "立即应用已经下载好的新版本并重启程序完成更新。用户说「立即更新 / 重启更新 / 升级到最新版」时用。", {}),
     _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
         {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
     _fn("edit_table", "填写/修改 Excel 表格的单元格并保存回原文件（自动先备份）。改之前先用 summarize_table 看清行列位置；"
@@ -218,6 +222,7 @@ class Tools:
         self.activity: list[str] = []
         self.outputs: list[dict] = []
         self.restricted = False
+        self.restart_requested = False
 
     # ------------------------------------------------------------ 调度
 
@@ -496,6 +501,43 @@ class Tools:
         except skills.SkillError as e:
             return str(e)
         return f"技能「{s['name']}」已{'启用' if s['enabled'] else '停用'}。"
+
+    # ------------------------------------------------------------ 自动更新
+
+    def _t_check_update(self) -> str:
+        from . import updater
+        res = updater.check_and_prepare(self.cfg, auto=False)
+        cur = res.get("current") or updater.VERSION
+        if not res.get("ok"):
+            return f"检查更新没成功：{res.get('error', '网络不通')}。当前版本 v{cur}。"
+        if not res.get("has_update"):
+            return f"当前已是最新版本 v{cur}，公开仓库里没有更新的版本。"
+        msg = f"发现新版本 v{res.get('latest')}（当前 v{cur}）。"
+        notes = (res.get("notes") or "").strip()
+        if notes:
+            msg += f"\n更新说明：{notes[:300]}"
+        if res.get("prepared"):
+            msg += "\n新版本已经下载安装好，说「立即更新」我就重启生效；下次启动也会自动换上。"
+        else:
+            msg += f"\n新版本没下载下来：{res.get('error', '网络原因')}，稍后再试。"
+        return msg
+
+    def _t_apply_update(self) -> str:
+        from . import updater
+        pend = updater.pending_info()
+        if pend and updater.is_newer(str(pend.get("version") or ""), updater.VERSION):
+            self.restart_requested = True
+            return f"新版本 v{pend['version']} 已经准备好了，正在重启更新，稍等一下我就回来。"
+        res = updater.check_and_prepare(self.cfg, auto=False)
+        cur = res.get("current") or updater.VERSION
+        if not res.get("ok"):
+            return f"更新没成功：{res.get('error', '检查更新出错')}。当前还是 v{cur}。"
+        if not res.get("has_update"):
+            return f"当前已是最新版本 v{cur}，不用更新。"
+        if not res.get("prepared"):
+            return f"新版本 v{res.get('latest')} 下载失败：{res.get('error', '网络原因')}，稍后再试。"
+        self.restart_requested = True
+        return f"新版本 v{res.get('latest')} 已下载安装好，正在重启更新，稍等一下我就回来。"
 
     # ------------------------------------------------------------ 表格读写
 

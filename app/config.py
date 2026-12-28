@@ -81,6 +81,13 @@ DEFAULTS: dict[str, Any] = {
         "orb_low_power": False,
         "mode": "hud",
     },
+    "update": {
+        "enabled": True,       # 启动时检查公开仓库的新版本
+        "auto": True,          # 自动下载安装并在空闲时重启；false 只提示不升级
+        "repo": "piaoyes275297/digi-agent",
+        "branch": "main",
+        "mirror": "",          # 可选：GitHub 下载加速前缀，如 https://ghfast.top/
+    },
 }
 
 

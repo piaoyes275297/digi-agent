@@ -135,6 +135,10 @@ def selftest() -> int:
     st = kb.stats()
     print("== 配置 ==", cfg.path, "has_llm=", cfg.has_llm, "| kb root=", kb.root)
     print("== 技能 ==", len(skills.scan()), "个 |", skills.summary_text().splitlines()[0])
+    from . import updater
+    _us = updater.settings(cfg)
+    print("== 版本 ==", updater.state_text(), "| 启动检查", "开" if _us["enabled"] else "关",
+          "| 自动更新", "开" if _us["auto"] else "关", "| 仓库", _us["repo"])
     print("== 资料库 ==", {k: st.get(k) for k in ("files", "docs_indexed", "chunks", "size_gb")})
     for q in ("2026年精品课获奖情况", "信息部职责分工", "正版化采购"):
         hits = kb.search(q, top_k=3)

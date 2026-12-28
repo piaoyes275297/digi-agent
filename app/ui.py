@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-from . import skills as skills_mod, winapi
+from . import skills as skills_mod, updater as updater_mod, winapi
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 from .orb import BrainOrb
 from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
@@ -382,6 +382,10 @@ class AgentApp:
         self.speaker.on_error = lambda msg: self.q.put(("error", f"🔈 {msg}"))
         self.brain.on_tool = lambda n, a: self.q.put(("tool", n, a))
         self._poll()
+        self._update_checking = False
+        self._restart_pending = False
+        if self.cfg.get("update.enabled", True):
+            self.root.after(3000, lambda: self._start_update_check(auto=True))
 
     # ------------------------------------------------------------ 窗口
 
@@ -964,6 +968,103 @@ class AgentApp:
 
         threading.Thread(target=work, name="kb", daemon=True).start()
 
+    # ------------------------------------------------------------ 更新
+
+    def _start_update_check(self, auto: bool = False) -> None:
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if auto:
+            self.set_status("检查更新…", VIOLET)
+
+        def work() -> None:
+            try:
+                res = updater_mod.check_and_prepare(self.cfg, auto=auto)
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": str(e)}
+            self.q.put(("update", res, auto))
+
+        threading.Thread(target=work, name="update", daemon=True).start()
+
+    def _on_update_result(self, res: dict, auto: bool = False) -> None:
+        cur = res.get("current") or updater_mod.VERSION
+        if not res.get("ok"):
+            if auto:
+                self.set_status("待命中")
+                return
+            err = str(res.get("error") or "网络不通")[:120]
+            self.set_status("检查更新失败", WARN)
+            self.chat.add_note(f"检查更新没成功：{err}（当前版本 v{cur}）")
+            return
+        latest = str(res.get("latest") or "")
+        if not res.get("has_update"):
+            if auto:
+                self.set_status("待命中")
+            else:
+                self.set_status("已是最新版本", GREEN)
+                self.chat.add_note(f"当前已是最新版本 v{cur}，公开仓库里没有更新的版本。")
+            return
+        if res.get("prepared"):
+            self.set_status("新版本已就绪", GREEN)
+            self.chat.add_note(f"发现新版本 v{latest}（当前 v{cur}），已下载并安装好。")
+            if auto and self.cfg.get("update.auto", True):
+                self._schedule_restart(f"新版本 v{latest} 就绪，空闲时自动重启更新…", delay=2.5)
+            else:
+                self.chat.add_note("说「立即更新」或者关掉重开，就会用上新版本。")
+        else:
+            self.set_status("发现新版本", GREEN)
+            self.chat.add_note(f"发现新版本 v{latest}（当前 v{cur}）。到「设置 → 更新」点「检查更新」，"
+                               "或对我说「立即更新」，我就下载安装并重启。")
+
+    def _schedule_restart(self, msg: str = "", delay: float = 2.0) -> None:
+        if self._restart_pending:
+            return
+        self._restart_pending = True
+        if msg:
+            self.chat.add_note(msg)
+        self.set_status("准备重启更新…", GREEN)
+        self.root.after(int(max(0.2, delay) * 1000), self._maybe_restart_update)
+
+    def _maybe_restart_update(self) -> None:
+        if self.busy or self.listening or self._hud_state == "speaking":
+            self.root.after(1800, self._maybe_restart_update)
+            return
+        self._do_restart_update()
+
+    def _do_restart_update(self) -> None:
+        try:
+            self._save_geometry()
+            self.cfg.save()
+        except Exception:
+            pass
+        try:
+            self.orb.stop()
+        except Exception:
+            pass
+        try:
+            from . import music
+            music.shutdown()
+        except Exception:
+            pass
+        try:
+            self.speaker.shutdown()
+        except Exception:
+            pass
+        ok = False
+        try:
+            ok = updater_mod.restart_now()
+        except Exception:
+            ok = False
+        if ok:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            os._exit(0)
+        self._restart_pending = False
+        self.chat.add_note("自动重启没成功：请手动关掉程序再打开，更新会在下次启动时生效。")
+        self.set_status("下次启动生效", WARN)
+
     def quit(self) -> None:
         try:
             self._save_geometry()
@@ -1017,6 +1118,12 @@ class AgentApp:
             self.set_status("待命中")
             self.set_state("speaking")
             self._safe_say(text)
+            if getattr(getattr(self.brain, "tools", None), "restart_requested", False):
+                try:
+                    self.brain.tools.restart_requested = False
+                except Exception:
+                    pass
+                self._schedule_restart("新版本已就绪，马上重启更新，稍等几秒…", delay=2.5)
         elif kind == "tool":
             name, args = item[1], item[2]
             label = self._tool_label(name, args)
@@ -1038,6 +1145,18 @@ class AgentApp:
             self._after_listen(item[1] or "")
         elif kind == "heard_error":
             self._after_listen(None, item[1])
+        elif kind == "update_manual":
+            cb = getattr(self, "_settings_update_cb", None)
+            self._settings_update_cb = None
+            if cb is not None:
+                try:
+                    cb(item[1] if len(item) > 1 else {})
+                except Exception:
+                    pass
+        elif kind == "update":
+            self._update_checking = False
+            self._on_update_result(item[1] if len(item) > 1 else {},
+                                   bool(item[2]) if len(item) > 2 else False)
         elif kind == "catalog":
             self.brain.set_catalog(item[1])
             self.set_status(f"程序目录已更新 · {len(item[1])}", GREEN)
@@ -1099,6 +1218,8 @@ class AgentApp:
             "install_skill": lambda a: f"安装技能 · {str(a.get('source', ''))[-24:]}",
             "uninstall_skill": lambda a: f"卸载技能 · {str(a.get('name', ''))[:18]}",
             "set_skill_enabled": lambda a: f"{'启用' if a.get('enabled', True) else '停用'}技能 · {str(a.get('name', ''))[:16]}",
+            "check_update": lambda a: "检查新版本",
+            "apply_update": lambda a: "安装更新并重启",
             "summarize_table": lambda a: "分析表格",
             "edit_table": lambda a: f"填写表格 · {len(a.get('cells') or {})} 个单元格",
             "list_emails": lambda a: f"查看邮件 · {str(a.get('folder', '收件箱'))[:10]}",
@@ -1473,6 +1594,71 @@ class AgentApp:
                       font=self.font_small, cursor="hand2", padx=6).pack(side="left", padx=(0, 5))
         render_skills()
 
+        section("更新（公开仓库自动升级）")
+        tk.Label(body, text="启动后自动检查公开仓库的新版本：发现新版就下载安装，空闲时重启生效（只覆盖程序文件，"
+                            "不动 data 里的资料和设置）。国内访问 GitHub 慢时，可在 data\\config.json 的 update.mirror 填加速地址。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18)
+        upd_on_var = tk.BooleanVar(value=bool(self.cfg.get("update.enabled", True)))
+        upd_auto_var = tk.BooleanVar(value=bool(self.cfg.get("update.auto", True)))
+        tk.Checkbutton(body, text="启动时自动检查新版本", variable=upd_on_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(4, 0))
+        tk.Checkbutton(body, text="自动更新（下载安装并重启；关掉则只提示，等你说「立即更新」）", variable=upd_auto_var,
+                       bg=BG, fg=TEXT, selectcolor=PANEL2, activebackground=BG, activeforeground=TEXT,
+                       font=self.font_small).pack(anchor="w", padx=16)
+        upd_row = tk.Frame(body, bg=BG)
+        upd_row.pack(anchor="w", padx=18, pady=(4, 8))
+        upd_btn = tk.Button(upd_row, text="检查更新", bg="#0f3346", fg=CYAN, relief="flat",
+                            font=self.font_small, cursor="hand2", padx=8)
+        upd_btn.pack(side="left")
+        upd_state = tk.Label(upd_row, text=f"当前版本 v{updater_mod.VERSION}", bg=BG, fg=MUTED, font=self.font_small)
+        upd_state.pack(side="left", padx=(8, 0))
+
+        def check_update_click() -> None:
+            upd_btn.configure(state="disabled", text="检查中…")
+            upd_state.configure(text=f"当前 v{updater_mod.VERSION} · 正在检查…", fg=VIOLET)
+
+            def work() -> None:
+                try:
+                    res = updater_mod.check_and_prepare(self.cfg, auto=False)
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "error": str(e)}
+                self.q.put(("update_manual", res))
+
+            def done(res: dict) -> None:
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                upd_btn.configure(state="normal", text="检查更新")
+                cur = res.get("current") or updater_mod.VERSION
+                if not res.get("ok"):
+                    err = str(res.get("error") or "网络不通")[:160]
+                    upd_state.configure(text=f"检查失败：{err}", fg=WARN)
+                    return
+                if not res.get("has_update"):
+                    upd_state.configure(text=f"已是最新版本 v{cur}", fg=GREEN)
+                    messagebox.showinfo("已是最新版本", f"当前 v{cur}，公开仓库里没有更新的版本。", parent=win)
+                    return
+                latest = res.get("latest") or ""
+                if res.get("prepared"):
+                    upd_state.configure(text=f"新版本 v{latest} 已下载安装，重启后生效", fg=GREEN)
+                    messagebox.showinfo("发现新版本",
+                                        f"发现新版本 v{latest}（当前 v{cur}），已经下载安装好。\n\n"
+                                        "重启程序后生效：关掉重开，或对我说「立即更新」。", parent=win)
+                else:
+                    err = str(res.get("error") or "网络原因")[:160]
+                    upd_state.configure(text=f"发现新版本 v{latest}，但下载失败", fg=WARN)
+                    messagebox.showwarning("新版本下载失败",
+                                           f"发现新版本 v{latest}，但下载没成功：\n{err}\n\n稍后再试即可。", parent=win)
+
+            self._settings_update_cb = done
+            threading.Thread(target=work, name="update-check", daemon=True).start()
+
+        self._settings_update_cb = None
+        upd_btn.configure(command=check_update_click)
+
         def save():
             org_v = org_e.get().strip() or DEFAULT_ORG
             email_v = email_e.get().strip()
@@ -1501,6 +1687,8 @@ class AgentApp:
             self.cfg.set("ui.always_on_top", bool(top_var.get()))
             self.cfg.set("ui.orb_low_power", bool(orb_var.get()))
             self.cfg.set("awakening.every_time", bool(awake_var.get()))
+            self.cfg.set("update.enabled", bool(upd_on_var.get()))
+            self.cfg.set("update.auto", bool(upd_auto_var.get()))
             new_mode = "hud" if mbox.current() == 0 else "script"
             mode_changed = new_mode != self.mode
             self.cfg.set("ui.mode", new_mode)
