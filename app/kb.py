@@ -615,12 +615,12 @@ class KB:
                 for f in files:
                     lines.append(f"• {f['name']}（{f['year']} · {f['cat']}）")
                 return "\n".join(lines), []
-            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/科室/活动名，我再翻一遍。", []
+            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
         terms = query_terms(question)
         result_intent = any(k in question for k in ("情况", "怎么样", "多少", "进展", "成果", "成绩", "做了", "完成", "总结", "亮点", "数据"))
         duty_intent = any(k in question for k in ("职责", "分工", "谁负责", "人员", "谁"))
         if not hits:
-            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/科室/活动名，我再翻一遍。", []
+            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
         if result_intent:
             extra = self.search(question, top_k=6, name_any=("总结", "报告", "汇总", "名单", "统计", "流水", "情况", "计划"))
             if extra:
