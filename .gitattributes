@@ -1,0 +1,9 @@
+# 文本自动识别；脚本与二进制不做换行转换，避免破坏编码
+* text=auto
+*.vbs -text
+*.bat -text
+*.docx binary
+*.png binary
+*.jpg binary
+*.mp3 binary
+*.wav binary

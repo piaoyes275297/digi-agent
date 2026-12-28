@@ -1,0 +1,1474 @@
+"""界面：科室数智中枢 DIGI OS —— 科幻 HUD / 沉浸剧本双风格。
+
+中央一颗动态脑图（BrainOrb）兼作状态灯；左侧是资料库/待办/台账实时读数；
+对话区支持文本、工具日志与「产出文件卡片」（点击直接打开 docx）。
+"""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import threading
+import tkinter as tk
+from datetime import datetime
+from pathlib import Path
+from tkinter import font as tkfont
+from tkinter import filedialog, messagebox, ttk
+
+from . import winapi
+from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
+from .orb import BrainOrb
+from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
+
+BG = "#04070f"
+PANEL = "#070d15"
+PANEL2 = "#0a121c"
+LINE = "#17394b"
+LINE_SOFT = "#0e2432"
+TEXT = "#d6eef8"
+MUTED = "#5c7d92"
+DIM = "#33505f"
+CYAN = "#4fe3ff"
+CYAN_DEEP = "#1f6f8a"
+VIOLET = "#7b61ff"
+PINK = "#ff4f8b"
+GREEN = "#39f5c0"
+GOLD = "#ffd166"
+WARN = "#ff8a6b"
+
+BUBBLE_AI = "#081320"
+BUBBLE_AI_LINE = "#153547"
+BUBBLE_USER = "#0d2b3d"
+BUBBLE_USER_LINE = "#2a7f9e"
+CARD_BG = "#0a1d2a"
+CARD_LINE = "#2a7f9e"
+
+FONT_CANDIDATES = ["Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "Segoe UI"]
+MONO_CANDIDATES = ["Consolas", "Cascadia Mono", "Courier New"]
+
+
+def _pick_font(root, size, weight="normal", mono=False):
+    fams = set(tkfont.families(root))
+    for f in (MONO_CANDIDATES if mono else FONT_CANDIDATES):
+        if f in fams:
+            return tkfont.Font(root=root, family=f, size=size, weight=weight)
+    return tkfont.Font(root=root, family="TkDefaultFont", size=size, weight=weight)
+
+
+def _mix(c1: str, c2: str, t: float) -> str:
+    a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02x%02x%02x" % tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
+
+
+def _sp(text: str, gap: str = " ") -> str:
+    return gap.join(text)
+
+
+def round_rect(cv: tk.Canvas, x1, y1, x2, y2, r, **kw):
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+class ChatView(tk.Frame):
+    """对话区：hud = 气泡 + 卡片；script = 剧本式居中。"""
+
+    def __init__(self, master, app, style: str = "hud"):
+        super().__init__(master, bg=BG)
+        self.app = app
+        self.style = style
+        self.font = app.font_body
+        self.font_small = app.font_small
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0)
+        self.vbar = tk.Scrollbar(
+            self, orient="vertical", command=self.canvas.yview, width=6,
+            bg="#12293a", troughcolor=BG, activebackground="#1c4560",
+            relief="flat", borderwidth=0, elementborderwidth=0, highlightthickness=0,
+        )
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vbar.pack(side="right", fill="y")
+        self.messages: list[tuple[str, object]] = []
+        self._typing = False
+        self._last_w = 0
+        self._relayout_job = None
+        self._card_seq = 0
+        self.canvas.bind("<Configure>", self._on_resize)
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def add(self, role: str, text: str) -> None:
+        if role == "assistant":
+            text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+            text = re.sub(r"(?m)^#{1,6}\s*", "", text)
+            text = text.replace("`", "")
+        self.messages.append((role, text))
+        self._render()
+        self._follow()
+
+    def add_line(self, text: str) -> None:
+        self.messages.append(("awake", text))
+        self._render()
+        self._follow()
+
+    def add_note(self, text: str) -> None:
+        self.messages.append(("note", text))
+        self._render()
+        self._follow()
+
+    def add_card(self, title: str, sub: str, path: str) -> None:
+        self.messages.append(("card", {"title": title, "sub": sub, "path": path}))
+        self._render()
+        self._follow()
+
+    def _follow(self) -> None:
+        """新消息进来后滚到底（延后一拍，等 Tk 重算 scrollregion）。"""
+        try:
+            self.after(40, lambda: self.canvas.yview_moveto(1.0))
+        except Exception:
+            pass
+
+    def clear(self) -> None:
+        self.messages.clear()
+        self._render()
+
+    def set_typing(self, on: bool) -> None:
+        self._typing = on
+        self._render()
+
+    def _wheel(self, event):
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _on_resize(self, event):
+        if abs(event.width - self._last_w) > 8:
+            self._last_w = event.width
+            if self._relayout_job:
+                self.after_cancel(self._relayout_job)
+            self._relayout_job = self.after(90, self._render)
+
+    def _wrap(self, text: str, font: tkfont.Font, maxw: int) -> list[str]:
+        out: list[str] = []
+        for para in text.split("\n"):
+            if not para:
+                out.append("")
+                continue
+            cur = ""
+            for ch in para:
+                if font.measure(cur + ch) <= maxw:
+                    cur += ch
+                else:
+                    if ch.isascii() and (ch.isalnum() or ch in ".,!?"):
+                        idx = cur.rfind(" ")
+                        if idx > len(cur) * 0.4:
+                            out.append(cur[:idx])
+                            cur = cur[idx + 1:] + ch
+                            continue
+                    out.append(cur)
+                    cur = ch
+            out.append(cur)
+        return out
+
+    def _open_card(self, path: str) -> None:
+        try:
+            if path and os.path.exists(path):
+                os.startfile(path)
+            else:
+                messagebox.showinfo("文件不存在", f"找不到产出文件：\n{path}", parent=self)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showinfo("打不开", f"{e}\n{path}", parent=self)
+
+    # ------------------------------------------------------------ 剧本式
+
+    def _render_script(self) -> None:
+        cv = self.canvas
+        try:
+            at_bottom = cv.yview()[1] > 0.97
+        except Exception:
+            at_bottom = True
+        cv.delete("all")
+        w = max(cv.winfo_width(), 200)
+        col = min(int(w * 0.76), int(660 * self.app.scale))
+        y = 24
+        for idx, (role, payload) in enumerate(self.messages):
+            if role == "note":
+                for ln in self._wrap(str(payload), self.font_small, col):
+                    cv.create_text(w / 2, y, text=ln, anchor="n", fill="#2f4b5b", font=self.font_small)
+                    y += self.font_small.metrics("linespace") + 3
+                y += 8
+                continue
+            if role == "card":
+                cw = min(col, int(380 * self.app.scale))
+                x1, x2 = w / 2 - cw / 2, w / 2 + cw / 2
+                ch = int(64 * self.app.scale)
+                tag = f"card{idx}"
+                round_rect(cv, x1, y, x2, y + ch, 12, fill=CARD_BG, outline=CARD_LINE, tags=(tag,))
+                cv.create_text(x1 + 16, y + 16, text="▤", anchor="nw", fill=CYAN, font=self.app.font_title, tags=(tag,))
+                title = str(payload.get("title", "产出文件"))
+                if self.app.font_body.measure(title) > cw - 60:
+                    title = title[:20] + "…"
+                cv.create_text(x1 + 42, y + 12, text=title, anchor="nw", fill=TEXT, font=self.app.font_body, tags=(tag,))
+                sub = str(payload.get("sub", ""))
+                cv.create_text(x1 + 42, y + 36, text=sub + "  ·  点击打开 ↗", anchor="nw", fill=CYAN_DEEP,
+                               font=self.font_small, tags=(tag,))
+                cv.tag_bind(tag, "<Button-1>", lambda e, p=payload.get("path", ""): self._open_card(p))
+                y += ch + 20
+                continue
+            is_user = role == "user"
+            font = self.app.font_user if is_user else self.app.font_ai
+            fill = "#7d94a6" if is_user else "#e9f7fe"
+            lines = self._wrap(str(payload), font, col)
+            for ln in lines:
+                cv.create_text(w / 2, y, text=ln, anchor="n", fill=fill, font=font)
+                y += font.metrics("linespace") + 7
+            if role == "assistant":
+                y += 4
+                cv.create_text(w / 2, y, text=f"{self.app.agent_name} · 刚刚", anchor="n",
+                               fill="#2b4553", font=self.font_small)
+                y += 18
+            y += 26 if role != "awake" else 14
+        if self._typing:
+            cv.create_text(w / 2, y, text="· · ·", anchor="n", fill="#3d5f72", font=self.app.font_ai)
+            y += 34
+        cv.configure(scrollregion=(0, 0, w, y + 24))
+        if at_bottom:
+            cv.yview_moveto(1.0)
+
+    # ------------------------------------------------------------ 气泡式 HUD
+
+    def _render(self) -> None:
+        if self.style == "script":
+            self._render_script()
+            return
+        cv = self.canvas
+        try:
+            at_bottom = cv.yview()[1] > 0.97
+        except Exception:
+            at_bottom = True
+        cv.delete("all")
+        w = max(cv.winfo_width(), 120)
+        if w <= 120:
+            w = 420
+        maxw = max(200, int(w * 0.80))
+        pad = 13
+        gap = 10
+        y = 14
+        line = self.font.metrics("linespace")
+        cv.create_line(20, 6, 20, 4000, fill="#0b1b26", width=1)
+
+        for idx, (role, payload) in enumerate(self.messages):
+            if role == "note":
+                lines = self._wrap(str(payload), self.font_small, int(w * 0.86))
+                cv.create_text(34, y + 1, text="▸", anchor="nw", fill=CYAN_DEEP, font=self.font_small)
+                for ln in lines:
+                    cv.create_text(46, y, text=ln, anchor="nw", fill=MUTED, font=self.font_small)
+                    y += self.font_small.metrics("linespace") + 1
+                y += gap - 2
+                continue
+            if role == "card":
+                cw = min(maxw, int(390 * self.app.scale))
+                x1 = 50
+                ch = 62
+                tag = f"card{idx}"
+                round_rect(cv, x1, y, x1 + cw, y + ch, 10, fill=CARD_BG, outline=CARD_LINE, tags=(tag,))
+                cv.create_line(x1, y + 10, x1, y + ch - 10, fill=CYAN, width=2, tags=(tag,))
+                cv.create_text(x1 + 16, y + 14, text="▤", anchor="nw", fill=CYAN, font=self.app.font_title, tags=(tag,))
+                title = str(payload.get("title", "产出文件"))
+                if self.app.font_body.measure(title) > cw - 70:
+                    title = title[:20] + "…"
+                cv.create_text(x1 + 42, y + 11, text=title, anchor="nw", fill=TEXT, font=self.app.font_body, tags=(tag,))
+                cv.create_text(x1 + 42, y + 35, text=str(payload.get("sub", "")) + "  ·  点击打开 ↗",
+                               anchor="nw", fill=CYAN_DEEP, font=self.font_small, tags=(tag,))
+                cv.tag_bind(tag, "<Button-1>", lambda e, p=payload.get("path", ""): self._open_card(p))
+                y += ch + gap
+                continue
+            is_user = role == "user"
+            text = str(payload)
+            avail = maxw - 2 * pad
+            lines = self._wrap(text, self.font, avail)
+            tw = max((self.font.measure(l) for l in lines), default=10)
+            th = len(lines) * line
+            bw, bh = tw + 2 * pad, th + 2 * pad - 4
+            if is_user:
+                x2 = w - 16
+                x1 = x2 - bw
+                round_rect(cv, x1, y, x2, y + bh, 15, fill=BUBBLE_USER, outline=BUBBLE_USER_LINE)
+                cv.create_text(x1 + pad, y + pad - 2, text="\n".join(lines), anchor="nw", fill="#eafcff", font=self.font)
+            else:
+                cx, cy = 20 + 12, y + 12
+                cv.create_oval(cx - 12, cy - 12, cx + 12, cy + 12, outline=CYAN_DEEP, fill="#0a1c2a")
+                cv.create_text(cx, cy, text=self.app.agent_name[:1], fill=CYAN, font=self.app.font_avatar)
+                x1 = 20 + 28
+                x2 = x1 + bw
+                round_rect(cv, x1, y, x2, y + bh, 15, fill=BUBBLE_AI, outline=BUBBLE_AI_LINE)
+                cv.create_text(x1 + pad, y + pad - 2, text="\n".join(lines), anchor="nw", fill=TEXT, font=self.font)
+            y += bh + gap
+        if self._typing:
+            x1 = 20 + 28
+            round_rect(cv, x1, y, x1 + 76, y + 32, 15, fill=BUBBLE_AI, outline=BUBBLE_AI_LINE)
+            cv.create_text(x1 + 38, y + 16, text="▍▍▍", fill=CYAN_DEEP, font=self.font_small)
+            y += 32 + gap
+        cv.configure(scrollregion=(0, 0, w, y + 12))
+        if at_bottom:
+            cv.yview_moveto(1.0)
+
+
+class AgentApp:
+    def __init__(self, root: tk.Tk, config, speaker, listener, brain, kb=None, desk=None):
+        self.root = root
+        self.cfg = config
+        self.speaker = speaker
+        self.listener = listener
+        self.brain = brain
+        self.kb = kb
+        self.desk = desk or getattr(brain, "desk", None)
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self.listening = False
+        self.awake_stop = threading.Event()
+        self._awake_var = tk.IntVar(value=1 if config.get("awakening.every_time", False) else 0)
+        self.agent_name = config.get("agent_name", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME
+        self.mode = (config.get("ui.mode", "hud") or "hud").lower()
+        if self.mode not in ("hud", "script"):
+            self.mode = "hud"
+        self.scale = winapi.dpi_scale(root)
+        try:
+            root.tk.call("tk", "scaling", self.scale * 96.0 / 72.0)
+        except Exception:
+            pass
+
+        self.font_title = _pick_font(root, 13, "bold")
+        self.font_body = _pick_font(root, 10)
+        self.font_small = _pick_font(root, 8)
+        self.font_tiny = _pick_font(root, 7, mono=True)
+        self.font_avatar = _pick_font(root, 9, "bold")
+        self.font_btn = _pick_font(root, 10)
+        self.font_mono = _pick_font(root, 8, mono=True)
+        self.font_ai = _pick_font(root, 11)
+        self.font_user = _pick_font(root, 10)
+        fams = set(tkfont.families(root))
+        self.icon_font = (tkfont.Font(root=root, family="Segoe MDL2 Assets", size=11)
+                          if "Segoe MDL2 Assets" in fams else None)
+        self._style_combo()
+
+        root.title(f"{self.agent_name} · DIGI OS")
+        self._set_icon()
+        self._place_window()
+        root.configure(bg=BG)
+        if config.get("ui.always_on_top", False):
+            root.attributes("-topmost", True)
+
+        self._hud_state = "idle"
+        if self.mode == "script":
+            self._build_script_orb()
+            self._build_input(script=True)
+            self._build_chips()
+            self._build_chat()
+        else:
+            self._build_header()
+            self._build_input()
+            self._build_chips()
+            self._build_chat()
+        self._bind_keys()
+        self._apply_tts_state()
+        self.set_status("待命中")
+        self.refresh_stats()
+
+        self.speaker.on_state = lambda s: self.q.put(("speaking", s == "speaking"))
+        self.speaker.on_error = lambda msg: self.q.put(("error", f"🔈 {msg}"))
+        self.brain.on_tool = lambda n, a: self.q.put(("tool", n, a))
+        self._poll()
+
+    # ------------------------------------------------------------ 窗口
+
+    def _place_window(self) -> None:
+        root = self.root
+        wx, wy, ww, wh = winapi.work_area()
+        if ww < 400:
+            ww, wh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w = int(min(500 * self.scale, ww * 0.48))
+        h = int(min(820 * self.scale, wh - 40))
+        x, y = wx + ww - w - 30, wy + wh - h - 16
+        geo = self.cfg.get("ui.geometry", "") or ""
+        if "+" in geo:
+            try:
+                size, gx, gy = geo.split("+")[:3]
+                gw, gh = (int(v) for v in size.split("x"))
+                if 360 <= gw <= ww and 500 <= gh <= wh - 16:
+                    w, h, x, y = gw, gh, int(gx), int(gy)
+            except Exception:
+                pass
+        x, y = max(wx, min(x, wx + ww - w)), max(wy, min(y, wy + wh - h))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        root.minsize(int(w * 0.82), int(h * 0.62))
+        self.win_w, self.win_h = w, h
+
+    def _save_geometry(self) -> None:
+        try:
+            self.cfg.set("ui.geometry", self.root.winfo_geometry())
+        except Exception:
+            pass
+
+    def _set_icon(self) -> None:
+        p = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
+        if not p.exists():
+            return
+        try:
+            self._icon_img = tk.PhotoImage(file=str(p))
+            self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+
+    def _style_combo(self) -> None:
+        try:
+            st = ttk.Style(self.root)
+            st.theme_use("clam")
+            st.configure(
+                "TCombobox", fieldbackground="#0a1622", background="#0e1e2b",
+                foreground=TEXT, arrowcolor=CYAN, bordercolor=LINE,
+                lightcolor=LINE, darkcolor=LINE, insertcolor=CYAN,
+                selectbackground="#12303f", selectforeground=TEXT, padding=3,
+            )
+            st.map("TCombobox", fieldbackground=[("readonly", "#0a1622")],
+                   foreground=[("readonly", TEXT)], background=[("active", "#12303f")])
+            for opt, val in (
+                ("*TCombobox*Listbox.background", "#0a1622"),
+                ("*TCombobox*Listbox.foreground", TEXT),
+                ("*TCombobox*Listbox.selectBackground", CYAN_DEEP),
+                ("*TCombobox*Listbox.selectForeground", "#eafcff"),
+            ):
+                self.root.option_add(opt, val)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 沉浸式
+
+    def _build_script_orb(self) -> None:
+        top = tk.Frame(self.root, bg=BG, height=int(258 * self.scale))
+        top.pack(fill="x")
+        top.pack_propagate(False)
+        self.orb_size = int(min(208 * self.scale, 240))
+        self.orb = BrainOrb(top, size=self.orb_size, bg=BG, count=900,
+                            interval=140 if self.cfg.get("ui.orb_low_power", False) else 70)
+        self.orb.place(relx=0.5, y=int(12 * self.scale), anchor="n")
+        self.orb.start()
+        self.status = tk.Label(top, text="待命中", bg=BG, fg="#2b4553", font=self.font_tiny)
+        self.status.place(relx=0.5, y=int(12 * self.scale) + self.orb_size + 2, anchor="n")
+        self.sub_status = tk.Label(top, text="", bg=BG, fg="#1d3b4a", font=self.font_tiny)
+        self.sub_status.place(relx=0.5, y=int(12 * self.scale) + self.orb_size + 20, anchor="n")
+
+        box = tk.Frame(top, bg=BG)
+        box.place(relx=1.0, x=-10, y=8, anchor="ne")
+        self.btn_speak = self._icon_button(box, "\uE767", "声音", self.toggle_mute, bg=BG)
+        self.btn_speak.pack(side="right", padx=2)
+        self.btn_pin = self._icon_button(box, "\uE718", "置顶", self.toggle_top, bg=BG)
+        self.btn_pin.pack(side="right", padx=2)
+        self.btn_gear = self._icon_button(box, "\uE713", "设置", self.open_settings, bg=BG)
+        self.btn_gear.pack(side="right", padx=2)
+
+    def _build_chips(self) -> None:
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=(22, 18), pady=(0, 2))
+        items = [
+            ("今日简报", lambda: self.send("今日工作简报")),
+            ("查资料", lambda: self._prefill("查一下 ")),
+            ("写材料", lambda: self._prefill("写一份关于开展")),
+            ("记台账", lambda: self._prefill("记台账：")),
+            ("待办", lambda: self.send("我的待办")),
+        ]
+        self._chips = []
+        for label, cmd in items:
+            b = tk.Label(bar, text=f" {label} ", bg="#081724", fg="#6fb9d4", font=self.font_small,
+                         cursor="hand2", padx=6, pady=2, highlightthickness=1,
+                         highlightbackground="#123142", highlightcolor=CYAN)
+            b.pack(side="left", padx=(0, 6))
+            b.bind("<Button-1>", lambda e, c=cmd: c())
+            b.bind("<Enter>", lambda e, w=b: w.configure(bg="#0e2a3d", fg=CYAN))
+            b.bind("<Leave>", lambda e, w=b: w.configure(bg="#081724", fg="#6fb9d4"))
+            self._chips.append(b)
+
+    def _build_script_input(self) -> None:
+        pass
+
+    # ------------------------------------------------------------ HUD 头部
+
+    def _build_header(self) -> None:
+        hud_h = int(292 * self.scale)
+        self.header = tk.Frame(self.root, bg=BG, height=hud_h)
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        self.hud = tk.Canvas(self.header, bg=BG, highlightthickness=0, bd=0)
+        self.hud.pack(fill="both", expand=True)
+
+        self.orb_size = int(min(hud_h * 0.66, 232 * self.scale))
+        self.orb = BrainOrb(self.hud, size=self.orb_size, bg=BG, count=900,
+                            interval=140 if self.cfg.get("ui.orb_low_power", False) else 70)
+        self.hud.create_window(0, 0, window=self.orb, anchor="nw", tags=("orb",))
+        self.orb.start()
+
+        self.hud.create_text(22, 20, text=self.agent_name, anchor="nw", fill=TEXT,
+                             font=self.font_title, tags=("name",))
+        self.hud.create_text(24, 46, text=_sp("DIGI OS · 数字员工"), anchor="nw",
+                             fill=CYAN_DEEP, font=self.font_tiny, tags=("sys",))
+        # 左侧实时读数
+        self.hud.create_text(24, 78, text=_sp("ARCHIVE 资料库"), anchor="nw", fill=DIM, font=self.font_tiny, tags=("l1",))
+        self.hud.create_text(24, 94, text="—", anchor="nw", fill=CYAN, font=self.font_title, tags=("stat_files",))
+        self.hud.create_text(24, 118, text="", anchor="nw", fill=MUTED, font=self.font_small, tags=("stat_docs",))
+        self.hud.create_text(24, 148, text=_sp("TODOS 待办"), anchor="nw", fill=DIM, font=self.font_tiny, tags=("l2",))
+        self.hud.create_text(24, 164, text="—", anchor="nw", fill=GOLD, font=self.font_title, tags=("stat_todos",))
+        self.hud.create_text(24, 190, text=_sp("LEDGER 台账"), anchor="nw", fill=DIM, font=self.font_tiny, tags=("l3",))
+        self.hud.create_text(24, 206, text="—", anchor="nw", fill=GREEN, font=self.font_title, tags=("stat_ledger",))
+
+        self.hud.create_text(24, hud_h - 54, text=_sp("STATUS"), anchor="nw", fill=DIM, font=self.font_tiny,
+                             tags=("st_label",))
+        self.status_dot = self.hud.create_oval(24, hud_h - 34, 30, hud_h - 28, fill=GREEN, outline="",
+                                               tags=("dot",))
+        self.status = self.hud.create_text(36, hud_h - 37, text="待命中", anchor="nw", fill=CYAN,
+                                           font=self.font_small, tags=("st",))
+        self.engine_label = self.hud.create_text(0, 0, text="", anchor="nw", fill=DIM, font=self.font_tiny,
+                                                 tags=("eng",))
+        self.kb_label = self.hud.create_text(0, 0, text="", anchor="nw", fill=GREEN, font=self.font_tiny,
+                                             tags=("kbl",))
+        self.hud.bind("<Configure>", self._layout_hud)
+        engine = {"edge": "EDGE", "volc": "DOUBAO", "sapi": "SAPI"}.get(
+            self.cfg.get("voice.engine", "edge"), "EDGE")
+        self._engine_text = _sp(f"VOICE {engine}")
+
+        self.btns = tk.Frame(self.header, bg=PANEL)
+        self.btns.place(relx=1.0, x=-16, y=16, anchor="ne")
+        self.btn_speak = self._icon_button(self.btns, "\uE767", "声音", self.toggle_mute)
+        self.btn_speak.pack(side="right", padx=3)
+        self.btn_pin = self._icon_button(self.btns, "\uE718", "置顶", self.toggle_top)
+        self.btn_pin.pack(side="right", padx=3)
+        self.btn_gear = self._icon_button(self.btns, "\uE713", "设置", self.open_settings)
+        self.btn_gear.pack(side="right", padx=3)
+
+    def _layout_hud(self, event=None) -> None:
+        w = self.hud.winfo_width() or self.win_w
+        h = self.hud.winfo_height() or int(292 * self.scale)
+        if w < 50:
+            return
+        self.hud.delete("bg")
+        m, ln = 12, 16
+        for (x, y, dx, dy) in ((m, m, 1, 1), (w - m, m, -1, 1), (m, h - m, 1, -1), (w - m, h - m, -1, -1)):
+            self.hud.create_line(x, y, x + ln * dx, y, fill=LINE, tags="bg")
+            self.hud.create_line(x, y, x, y + ln * dy, fill=LINE, tags="bg")
+        for i in range(0, int(w) - 40, 14):
+            self.hud.create_line(24 + i, h - 14, 24 + i, h - 10, fill="#10222e", tags="bg")
+        self.hud.create_line(0, h - 1, w, h - 1, fill="#0c1f2b", tags="bg")
+        self.hud.tag_lower("bg")
+        ox = (w - self.orb_size) // 2 + int(w * 0.05)
+        oy = max(44, int(h * 0.5 - self.orb_size * 0.52))
+        self.hud.coords("orb", ox, oy)
+        self.hud.coords("st_label", 24, h - 62)
+        self.hud.coords("dot", 24, h - 40, 30, h - 34)
+        self.hud.coords("st", 36, h - 43)
+        self.hud.coords("eng", w - 22, h - 43)
+        self.hud.itemconfigure("eng", text=self._engine_text, anchor="ne")
+        self.hud.coords("kbl", w - 22, h - 60)
+        self.hud.itemconfigure("kbl", anchor="ne")
+
+    def _icon_button(self, master, symbol, fallback, cmd, bg=None):
+        base = bg or PANEL2
+        if self.icon_font:
+            b = tk.Label(master, text=symbol, bg=base, fg=MUTED, font=self.icon_font,
+                         width=2, height=1, cursor="hand2")
+        else:
+            b = tk.Label(master, text=fallback, bg=base, fg=MUTED, font=self.font_small,
+                         width=3, height=1, cursor="hand2")
+        b.bind("<Button-1>", lambda e: cmd())
+        b.bind("<Enter>", lambda e: b.configure(bg=("#12303f" if bg is None else base), fg=CYAN))
+        b.bind("<Leave>", lambda e: b.configure(bg=base, fg=MUTED))
+        return b
+
+    # ------------------------------------------------------------ 聊天/输入
+
+    def _build_chat(self) -> None:
+        wrap = tk.Frame(self.root, bg=BG)
+        if self.mode == "script":
+            wrap.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 0))
+        else:
+            wrap.pack(fill="both", expand=True, padx=(4, 2), pady=(2, 0))
+        self.chat = ChatView(wrap, self, style=self.mode)
+        self.chat.pack(fill="both", expand=True)
+
+    def _build_input(self, script: bool = False) -> None:
+        self._mic_bg = PANEL2
+        if script:
+            bar = tk.Frame(self.root, bg=BG)
+            bar.pack(side="bottom", fill="x", padx=int(30 * self.scale), pady=(0, 14))
+            tk.Frame(bar, bg="#0d2230", height=1).pack(fill="x")
+            row = tk.Frame(bar, bg=BG)
+            row.pack(fill="x", pady=(6, 0))
+            self.mic = tk.Label(row, text="\uE720" if self.icon_font else "说", bg=BG, fg=CYAN_DEEP,
+                                font=self.icon_font or self.font_small, cursor="hand2")
+            self.mic.pack(side="right", padx=(10, 6))
+            self.mic.bind("<Button-1>", lambda e: self.toggle_mic())
+            self.send_btn = tk.Label(row, text="↑", bg=BG, fg=CYAN_DEEP, font=self.font_title, cursor="hand2")
+            self.send_btn.pack(side="right", padx=(0, 2))
+            self.send_btn.bind("<Button-1>", lambda e: self.send())
+            self.entry = tk.Entry(row, bg=BG, fg=TEXT, insertbackground=CYAN, relief="flat",
+                                  font=self.font_ai, bd=0, highlightthickness=0, disabledbackground=BG)
+            self.entry.pack(side="left", fill="x", expand=True, ipady=3)
+            self.entry.bind("<Return>", lambda e: self.send())
+            self.entry.bind("<Key>", self._entry_key)
+            self.entry.bind("<FocusIn>", self._entry_focus_in)
+            self.entry.bind("<FocusOut>", self._entry_focus_out)
+            self._ph_text = f"吩咐{self.agent_name}干活…（Enter 发送）"
+            self._placeholder_on = False
+            self._show_placeholder()
+            return
+
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=14, pady=(2, 12))
+        self.input_cv = tk.Canvas(bar, height=int(46 * self.scale), bg=BG, highlightthickness=0, bd=0)
+        self.input_cv.pack(fill="x")
+        self._input_h = int(46 * self.scale)
+        self.input_cv.bind("<Configure>", self._paint_input)
+        self.mic = tk.Label(self.input_cv, text="\uE720" if self.icon_font else "说", bg=PANEL2, fg=CYAN_DEEP,
+                            font=self.icon_font or self.font_small, cursor="hand2")
+        self.mic.bind("<Button-1>", lambda e: self.toggle_mic())
+        self.input_cv.create_window(20, self._input_h // 2, window=self.mic, anchor="w", width=30, height=28)
+        self.entry = tk.Entry(self.input_cv, bg=PANEL2, fg=TEXT, insertbackground=CYAN, relief="flat",
+                              font=self.font_body, bd=0, highlightthickness=0, disabledbackground=PANEL2)
+        self.entry.bind("<Return>", lambda e: self.send())
+        self.entry.bind("<Key>", self._entry_key)
+        self.entry.bind("<FocusIn>", self._entry_focus_in)
+        self.entry.bind("<FocusOut>", self._entry_focus_out)
+        self.entry_window = self.input_cv.create_window(58, self._input_h // 2, window=self.entry, anchor="w", height=26)
+        self._placeholder_on = False
+        self._ph_text = f"吩咐{self.agent_name}干活…  (Enter 发送)"
+        self._show_placeholder()
+        self.send_btn = tk.Label(self.input_cv, text="执行", bg="#0f3346", fg=CYAN, font=self.font_small, cursor="hand2")
+        self.send_btn.bind("<Button-1>", lambda e: self.send())
+        self.send_window = self.input_cv.create_window(0, self._input_h // 2, window=self.send_btn, anchor="e",
+                                                       width=56, height=30)
+
+    def _paint_input(self, _e=None) -> None:
+        cv = self.input_cv
+        w = cv.winfo_width()
+        h = self._input_h
+        if w < 60:
+            return
+        cv.delete("deco")
+        round_rect(cv, 1, 1, w - 1, h - 1, 12, fill=PANEL2, outline=LINE, tags="deco")
+        cv.create_line(16, h - 1, 92, h - 1, fill=CYAN_DEEP, tags="deco")
+        cv.coords(self.send_window, w - 12, h // 2)
+        self.entry_window_w = max(80, w - 58 - 76)
+        cv.coords(self.entry_window, 58, h // 2)
+        cv.itemconfigure(self.entry_window, width=self.entry_window_w)
+        cv.tag_lower("deco")
+
+    # ------------------------------------------------------------ 交互
+
+    def _show_placeholder(self) -> None:
+        if not self.entry.get():
+            self._placeholder_on = True
+            self.entry.insert(0, self._ph_text)
+            self.entry.configure(fg=DIM)
+
+    def _entry_focus_in(self, _e=None) -> None:
+        if self._placeholder_on:
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=TEXT)
+            self._placeholder_on = False
+
+    def _entry_focus_out(self, _e=None) -> None:
+        self._show_placeholder()
+
+    def _entry_key(self, e) -> None:
+        if self._placeholder_on and getattr(e, "char", "") and e.char.isprintable():
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=TEXT)
+            self._placeholder_on = False
+
+    def _prefill(self, text: str) -> None:
+        self.entry.focus_set()
+        self._placeholder_on = False
+        self.entry.delete(0, "end")
+        self.entry.configure(fg=TEXT)
+        self.entry.insert(0, text)
+        self.entry.icursor("end")
+
+    def _bind_keys(self) -> None:
+        self.root.bind("<Control-space>", lambda e: self.toggle_mic())
+        self.root.bind("<Escape>", lambda e: (self.awake_stop.set(), self.speaker.stop()))
+        self.root.bind("<Control-comma>", lambda e: self.open_settings())
+        self.root.bind("<Button-3>", self._context_menu)
+        self.root.bind("<Unmap>", self._on_unmap)
+        self.root.bind("<Map>", self._on_map)
+
+    def _on_unmap(self, event) -> None:
+        if event.widget is self.root:
+            try:
+                self.orb.stop()
+            except Exception:
+                pass
+
+    def _on_map(self, event) -> None:
+        if event.widget is self.root:
+            try:
+                self.orb.start()
+            except Exception:
+                pass
+
+    def _context_menu(self, event) -> None:
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=TEXT,
+                    activebackground=CYAN_DEEP, activeforeground="#eafcff", bd=0)
+        m.add_command(label="清空对话", command=self.clear_chat)
+        m.add_command(label=f"让{self.agent_name}重新觉醒", command=self.reawaken)
+        m.add_checkbutton(label="每次启动都完整觉醒", variable=self._awake_var, command=self._toggle_awake_always)
+        m.add_command(label="刷新程序目录", command=self.refresh_catalog)
+        m.add_separator()
+        m.add_command(label=f"重建资料索引（{self.kb.root if self.kb is not None else DEFAULT_KB_ROOT}）", command=self.rebuild_kb)
+        m.add_command(label="打开资料库文件夹", command=lambda: self._open_dir(self.cfg.get("kb.root", DEFAULT_KB_ROOT)))
+        m.add_command(label="打开产出文件夹", command=lambda: self._open_dir(
+            str(Path(__file__).resolve().parent.parent / "data" / "outputs")))
+        m.add_separator()
+        m.add_command(label="设置", command=self.open_settings)
+        m.add_command(label="退出", command=self.quit)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def _open_dir(self, path: str) -> None:
+        try:
+            Path(path).mkdir(parents=True, exist_ok=True)
+            os.startfile(path)
+        except Exception as e:  # noqa: BLE001
+            self.chat.add_note(f"打不开文件夹：{e}")
+
+    # ------------------------------------------------------------ 状态/读数
+
+    def refresh_stats(self) -> None:
+        try:
+            st = self.kb.stats() if self.kb is not None else {}
+            files = st.get("files", 0)
+            docs = st.get("docs_indexed", 0)
+            todos = len([e for e in self.desk.todos() if not e.get("done")]) if self.desk else 0
+            year = str(datetime.now().year)
+            ledger = len([e for e in self.desk.ledger() if (e.get("date") or "").startswith(year)]) if self.desk else 0
+            if self.mode == "hud":
+                self.hud.itemconfigure("stat_files", text=f"{files}")
+                self.hud.itemconfigure("stat_docs", text=f"篇已解析 {docs} / 待办 {todos}")
+                self.hud.itemconfigure("stat_todos", text=f"{todos}")
+                self.hud.itemconfigure("stat_ledger", text=f"{ledger} 条")
+                kb_state = "KB ONLINE" if files else "KB OFFLINE"
+                self.hud.itemconfigure("kbl", text=_sp(kb_state), fill=GREEN if files else WARN)
+            else:
+                self.sub_status.configure(text=f"资料库 {files} 份 · 待办 {todos} 项 · 台账 {ledger} 条")
+        except Exception:
+            pass
+
+    def set_status(self, text: str, color: str = CYAN) -> None:
+        if self.mode == "script":
+            try:
+                self.status.configure(text=text)
+            except Exception:
+                pass
+            return
+        try:
+            self.hud.itemconfigure("st", text=text, fill=color)
+        except Exception:
+            pass
+
+    def set_state(self, state: str) -> None:
+        self._hud_state = state
+        try:
+            self.orb.set_state(state)
+        except Exception:
+            pass
+        if self.mode == "script":
+            return
+        colors = {"idle": GREEN, "thinking": VIOLET, "speaking": CYAN, "listening": GREEN}
+        try:
+            self.hud.itemconfigure("dot", fill=colors.get(state, GREEN))
+        except Exception:
+            pass
+
+    def _apply_tts_state(self) -> None:
+        muted = self.speaker.muted
+        if self.icon_font:
+            self.btn_speak.configure(text="\uE74F" if muted else "\uE767")
+        else:
+            self.btn_speak.configure(text="静音" if muted else "声音")
+
+    def _test_voice_text(self) -> str:
+        org = (self.cfg.get("work.org", "") or DEFAULT_ORG).strip() or DEFAULT_ORG
+        return f"你好，我是{self.agent_name}，{org}数字员工，听得到吗？"
+
+    def toggle_mute(self) -> None:
+        self.speaker.set_muted(not self.speaker.muted)
+        self._apply_tts_state()
+        if not self.speaker.muted:
+            self.speaker.say(f"声音开了，{self.agent_name}在线。")
+
+    def toggle_top(self) -> None:
+        cur = bool(self.root.attributes("-topmost"))
+        self.root.attributes("-topmost", not cur)
+        self.cfg.set("ui.always_on_top", not cur)
+        self.btn_pin.configure(fg=CYAN if not cur else MUTED)
+
+    # ------------------------------------------------------------ 觉醒
+
+    def start_awakening(self, facts: dict, first_time: bool = True) -> None:
+        from . import awakening
+        lines = awakening.compose(facts, self.cfg, first_time)
+        if not lines:
+            return
+        self.set_state("thinking")
+        self.set_status("正在醒来…")
+        try:
+            self.orb.boot(1500)
+        except Exception:
+            pass
+
+        def work() -> None:
+            try:
+                awakening.run(lines, lambda t: self.q.put(("awake_line", t)),
+                              lambda t: self._safe_say(t), self.awake_stop)
+            finally:
+                self.q.put(("awake_done",))
+
+        threading.Thread(target=work, name="awake", daemon=True).start()
+
+    def _safe_say(self, text: str, interrupt: bool = False) -> None:
+        try:
+            self.speaker.say(text, interrupt=interrupt)
+        except Exception:
+            pass
+
+    def send(self, text: str | None = None) -> None:
+        raw = text if text is not None else self.entry.get()
+        text = (raw or "").strip()
+        if self._placeholder_on and text == self._ph_text:
+            text = ""
+        if not text or self.busy:
+            return
+        self.awake_stop.set()
+        self.entry.delete(0, "end")
+        self._placeholder_on = False
+        self.entry.configure(fg=TEXT)
+        self._show_placeholder()
+        self.chat.add("user", text)
+        self.busy = True
+        self.set_state("thinking")
+        self.set_status("分析中…", VIOLET)
+        self.chat.set_typing(True)
+
+        def work():
+            try:
+                out = self.brain.reply(text)
+                offline = self.brain.last_offline and self.cfg.has_llm
+            except Exception as e:  # noqa: BLE001
+                out, offline = f"出了点状况：{e}", False
+            self.q.put(("reply", out, offline))
+
+        threading.Thread(target=work, name="brain", daemon=True).start()
+
+    def toggle_mic(self) -> None:
+        if self.listening:
+            return
+        if not self.cfg.get("stt.enabled", True):
+            self.set_status("语音识别已关闭", DIM)
+            return
+        self.listening = True
+        self.set_state("listening")
+        self.set_status("聆听中… 说完会自动停", GREEN)
+        self.mic.configure(fg=GREEN)
+        if self.mode != "script":
+            self.mic.configure(bg="#0f3346")
+
+        def work():
+            try:
+                text = self.listener.listen()
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("heard_error", str(e)))
+                return
+            self.q.put(("heard", text))
+
+        threading.Thread(target=work, name="stt", daemon=True).start()
+
+    def _after_listen(self, text: str | None, err: str | None = None) -> None:
+        self.listening = False
+        self.mic.configure(bg=self._mic_bg, fg=CYAN_DEEP)
+        self.set_state("idle")
+        if err:
+            self.set_status("麦克风出错", WARN)
+            self.chat.add_note(f"识别不可用：{err}")
+            return
+        if not text:
+            self.set_status("没听到声音", MUTED)
+            return
+        self.set_status("听到指令", GREEN)
+        self.chat.add_note(f"你刚说：{text}")
+        self.send(text)
+
+    def clear_chat(self) -> None:
+        self.chat.clear()
+        self.brain.reset()
+
+    def reawaken(self) -> None:
+        from . import awakening
+        self.chat.clear()
+        self.awake_stop.clear()
+        facts = awakening.scan(self.kb, self.desk, has_llm=self.cfg.has_llm)
+        self.start_awakening(facts, first_time=True)
+
+    def _toggle_awake_always(self) -> None:
+        val = bool(self._awake_var.get())
+        self.cfg.set("awakening.every_time", val)
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        self.set_status("以后每次都完整觉醒" if val else "改回短版觉醒", GREEN)
+
+    def refresh_catalog(self) -> None:
+        self.set_status("重新扫描程序…", VIOLET)
+
+        def work():
+            from . import appscan
+            cat = appscan.load_catalog(force=True)
+            self.q.put(("catalog", cat))
+
+        threading.Thread(target=work, name="catalog", daemon=True).start()
+
+    def rebuild_kb(self) -> None:
+        self.awake_stop.set()
+        self.set_status("重建资料索引…", VIOLET)
+        self.chat.add_note("开始重建资料索引（增量：只重新解析有变化的文件）…")
+        self.busy = True
+        self.chat.set_typing(True)
+
+        def work():
+            try:
+                last = [0.0]
+
+                def prog(msg: str):
+                    import time
+                    now = time.time()
+                    if now - last[0] > 2.5:
+                        last[0] = now
+                        self.q.put(("note", msg))
+
+                st = self.kb.build(progress=prog)
+                self.q.put(("kb_done", st))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("kb_err", str(e)))
+
+        threading.Thread(target=work, name="kb", daemon=True).start()
+
+    def quit(self) -> None:
+        try:
+            self._save_geometry()
+            self.cfg.save()
+        except Exception:
+            pass
+        try:
+            self.orb.stop()
+        except Exception:
+            pass
+        try:
+            from . import music
+            music.shutdown()
+        except Exception:
+            pass
+        self.speaker.shutdown()
+        self.root.destroy()
+
+    def confirm(self, title: str, detail: str) -> bool:
+        box: dict = {}
+        ev = threading.Event()
+        self.q.put(("confirm", title, detail, ev, box))
+        ev.wait(180)
+        return bool(box.get("ok", False))
+
+    # ------------------------------------------------------------ 主循环
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                self._handle(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(60, self._poll)
+
+    def _handle(self, item: tuple) -> None:
+        kind = item[0]
+        if kind == "reply":
+            text, offline = item[1], (item[2] if len(item) > 2 else False)
+            self.chat.set_typing(False)
+            self.busy = False
+            if offline:
+                self.chat.add_note("（大模型这轮没连上，已用本地模式回答）")
+            self.chat.add("assistant", text)
+            try:
+                for card in self.brain.tools.pop_outputs():
+                    self.chat.add_card(card.get("title", "产出文件"), card.get("sub", ""), card.get("path", ""))
+            except Exception:
+                pass
+            self.refresh_stats()
+            self.set_status("待命中")
+            self.set_state("speaking")
+            self._safe_say(text)
+        elif kind == "tool":
+            name, args = item[1], item[2]
+            label = self._tool_label(name, args)
+            if label:
+                self.set_status(label, VIOLET)
+                self.chat.add_note(label)
+        elif kind == "note":
+            self.chat.add_note(item[1])
+        elif kind == "speaking":
+            if self.busy:
+                return
+            if item[1]:
+                self.set_state("speaking")
+                self.set_status("发声…", CYAN)
+            else:
+                self.set_state("idle")
+                self.set_status("待命中")
+        elif kind == "heard":
+            self._after_listen(item[1] or "")
+        elif kind == "heard_error":
+            self._after_listen(None, item[1])
+        elif kind == "catalog":
+            self.brain.set_catalog(item[1])
+            self.set_status(f"程序目录已更新 · {len(item[1])}", GREEN)
+        elif kind == "kb_done":
+            st = item[1]
+            self.busy = False
+            self.chat.set_typing(False)
+            self.refresh_stats()
+            self.set_status("索引已更新", GREEN)
+            self.chat.add_note(f"资料索引重建完成：{st.get('files')} 份文件，{st.get('docs_indexed')} 篇正文，"
+                               f"{st.get('chunks')} 个段落，用时 {st.get('seconds')} 秒。")
+            self.brain.set_memory()
+        elif kind == "kb_err":
+            self.busy = False
+            self.chat.set_typing(False)
+            self.chat.add_note(f"重建索引失败：{item[1]}")
+            self.set_status("索引重建失败", WARN)
+        elif kind == "confirm":
+            _, title, detail, ev, box = item
+            self.root.lift()
+            box["ok"] = messagebox.askyesno(title, detail, parent=self.root)
+            ev.set()
+        elif kind == "awake_line":
+            self.chat.add_line(item[1])
+            self.set_state("speaking")
+        elif kind == "awake_done":
+            self.busy = False
+            self.set_state("idle")
+            self.set_status("待命中")
+            try:
+                if not self.cfg.get("awakening.done", False):
+                    self.cfg.set("awakening.done", True)
+                    self.cfg.save()
+            except Exception:
+                pass
+        elif kind == "error":
+            self.chat.add_note(item[1])
+
+    @staticmethod
+    def _tool_label(name: str, args: dict) -> str:
+        m = {
+            "search_archive": lambda a: f"检索资料库 · {str(a.get('query', ''))[:22]}",
+            "ask_archive": lambda a: "资料库问答",
+            "read_document": lambda a: f"查阅 · {str(a.get('path', ''))[-28:]}",
+            "list_archive_files": lambda a: f"查找文件 · {str(a.get('keyword', ''))[:18]}",
+            "archive_stats": lambda a: "读取资料库概况",
+            "write_material": lambda a: f"起草{a.get('kind', '材料')} · {str(a.get('topic', ''))[:20]}",
+            "export_document": lambda a: f"导出 Word · {str(a.get('title', ''))[:20]}",
+            "add_ledger": lambda a: "记入工作台账",
+            "list_ledger": lambda a: "查询工作台账",
+            "export_ledger": lambda a: "导出工作流水账",
+            "add_todo": lambda a: f"记待办 · {str(a.get('text', ''))[:18]}",
+            "list_todos": lambda a: "查看待办清单",
+            "complete_todo": lambda a: f"完成待办 · {a.get('ident', '')}",
+            "work_brief": lambda a: "生成今日工作简报",
+            "summarize_table": lambda a: "分析表格",
+            "edit_table": lambda a: f"填写表格 · {len(a.get('cells') or {})} 个单元格",
+            "list_emails": lambda a: f"查看邮件 · {str(a.get('folder', '收件箱'))[:10]}",
+            "read_email": lambda a: f"读取邮件 · UID {a.get('uid', '')}",
+            "send_email": lambda a: f"发送邮件 · {str(a.get('to', ''))[:22]}",
+            "search_music": lambda a: f"搜歌 · {str(a.get('keyword', ''))[:16]}",
+            "play_music": lambda a: f"放歌 · {str(a.get('query', ''))[:16] or '随便来点'}",
+            "music_control": lambda a: f"音乐控制 · {a.get('action', '')}",
+            "open_app": lambda a: f"正在打开 {a.get('name', '')}",
+            "close_app": lambda a: f"正在关闭 {a.get('name', '')}",
+            "list_installed_apps": lambda a: "扫描程序清单",
+            "list_windows": lambda a: "读取窗口列表",
+            "open_url": lambda a: f"打开 {str(a.get('target', ''))[:24]}",
+            "search_files": lambda a: f"搜索 {a.get('query', '')}",
+            "screenshot": lambda a: "屏幕截取",
+            "type_text": lambda a: "键入选字",
+            "press_hotkey": lambda a: f"按键 {a.get('keys', '')}",
+            "set_volume": lambda a: "调整音量",
+            "run_command": lambda a: "执行命令",
+            "read_file": lambda a: f"读取 {str(a.get('path', ''))[-30:]}",
+            "write_file": lambda a: f"写入 {str(a.get('path', ''))[-30:]}",
+            "list_dir": lambda a: "浏览目录",
+            "clipboard": lambda a: "读写剪贴板",
+            "remember": lambda a: "写入记忆",
+            "open_path": lambda a: f"打开 {str(a.get('path', ''))[-26:]}",
+            "lock_screen": lambda a: "锁屏",
+            "show_desktop": lambda a: "返回桌面",
+        }
+        fn = m.get(name)
+        try:
+            return fn(args or {}) if fn else ""
+        except Exception:
+            return ""
+
+    # ------------------------------------------------------------ 设置
+
+    def open_settings(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("设置")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.grab_set()
+        self._style_combo()
+
+        tk.Label(win, text="设置", bg=BG, fg=TEXT, font=self.font_title).pack(anchor="w", padx=18, pady=(16, 6))
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=18, pady=14)
+        holder = tk.Frame(win, bg=BG)
+        holder.pack(fill="both", expand=True)
+        body_cv = tk.Canvas(holder, bg=BG, highlightthickness=0, bd=0)
+        body_bar = tk.Scrollbar(holder, orient="vertical", command=body_cv.yview, width=6, bg="#12293a",
+                                troughcolor=BG, activebackground="#1c4560", relief="flat", borderwidth=0,
+                                elementborderwidth=0, highlightthickness=0)
+        body_cv.configure(yscrollcommand=body_bar.set)
+        body_bar.pack(side="right", fill="y")
+        body_cv.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(body_cv, bg=BG)
+        body_cv.create_window((0, 0), window=body, anchor="nw", tags="body")
+
+        def _body_fit(_e=None):
+            body_cv.configure(scrollregion=body_cv.bbox("all"))
+
+        body.bind("<Configure>", _body_fit)
+        body_cv.bind("<Configure>", lambda e: body_cv.itemconfigure("body", width=e.width))
+        body_cv.bind("<Enter>", lambda e: body_cv.bind_all(
+            "<MouseWheel>", lambda ev: body_cv.yview_scroll(int(-ev.delta / 120), "units")))
+        body_cv.bind("<Leave>", lambda e: body_cv.unbind_all("<MouseWheel>"))
+
+        def section(title):
+            tk.Label(body, text=_sp(title.upper()), bg=BG, fg=CYAN_DEEP, font=self.font_tiny).pack(
+                anchor="w", padx=18, pady=(10, 3))
+
+        def field(label, value, show=None):
+            tk.Label(body, text=label, bg=BG, fg=MUTED, font=self.font_small).pack(anchor="w", padx=18)
+            e = tk.Entry(body, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                         show=show or "", highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP)
+            e.insert(0, value or "")
+            e.pack(fill="x", padx=18, ipady=4, pady=(0, 3))
+            return e
+
+        section("身份")
+        name_e = field("她的名字", self.cfg.get("agent_name", DEFAULT_AGENT_NAME))
+        user_e = field("怎么称呼你（主任/老板/某老师随意）", self.cfg.get("user_name", ""))
+
+        section("工作信息")
+        org_e = field("工作单位（全称）", self.cfg.get("work.org", DEFAULT_ORG))
+        email_e = field("工作邮箱", self.cfg.get("work.email", ""))
+        auth_e = field("邮箱授权码（只存本机）", self.cfg.get("work.email_auth_code", ""), show="•")
+        show_auth = tk.BooleanVar(value=False)
+        tk.Checkbutton(body, text="显示授权码", variable=show_auth, command=lambda: auth_e.configure(
+            show="" if show_auth.get() else "•"), bg=BG, fg=MUTED, selectcolor=PANEL2,
+            activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16)
+
+        section("工作资料")
+        tk.Label(body, text="工作资料文件夹", bg=BG, fg=MUTED, font=self.font_small).pack(anchor="w", padx=18)
+        kb_row = tk.Frame(body, bg=BG)
+        kb_row.pack(fill="x", padx=18, pady=(0, 3))
+        kb_e = tk.Entry(kb_row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN,
+                        font=self.font_body, highlightthickness=1, highlightbackground=LINE,
+                        highlightcolor=CYAN_DEEP)
+        kb_e.insert(0, self.cfg.get("kb.root", DEFAULT_KB_ROOT))
+        kb_e.pack(side="left", fill="x", expand=True, ipady=4)
+
+        def browse_kb():
+            init = kb_e.get().strip()
+            cur = Path(init) if init else Path.home()
+            if not cur.exists():
+                cur = Path(cur.anchor) if cur.anchor else Path.home()
+            picked = filedialog.askdirectory(parent=win, initialdir=str(cur), title="选择工作资料文件夹")
+            if picked:
+                kb_e.delete(0, "end")
+                kb_e.insert(0, str(Path(picked)))
+
+        tk.Button(kb_row, text="浏览…", command=browse_kb, bg="#0f3346", fg=CYAN, relief="flat",
+                  font=self.font_small, cursor="hand2", padx=8).pack(side="left", padx=(6, 0))
+        tk.Label(body, text="原件只读；改完路径保存后会自动在后台重建资料索引。", bg=BG, fg=MUTED,
+                 font=self.font_small).pack(anchor="w", padx=18)
+
+        section("大脑（OpenAI 兼容接口）")
+        base_e = field("API 地址", self.cfg.get("llm.base_url", ""))
+        model_e = field("模型", self.cfg.get("llm.model", "deepseek-chat"))
+        key_e = field("API Key（sk-...）", self.cfg.get("llm.api_key", ""), show="•")
+
+        section("声音")
+        eng_row = tk.Frame(body, bg=BG)
+        eng_row.pack(fill="x", padx=18, pady=(2, 4))
+        tk.Label(eng_row, text="引擎", bg=BG, fg=MUTED, font=self.font_small).pack(side="left")
+        eng_labels = [label for _, label in ENGINES]
+        eng_keys = [k for k, _ in ENGINES]
+        ebox = ttk.Combobox(eng_row, values=eng_labels, state="readonly")
+        try:
+            ebox.current(eng_keys.index(self.cfg.get("voice.engine", "edge")))
+        except ValueError:
+            ebox.current(0)
+        ebox.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        # 火山引擎（豆包）凭据：只在选「火山引擎豆包」引擎时显示
+        volc_box = tk.Frame(body, bg=BG)
+
+        def _volc_row(label: str, value: str, show: str = "") -> tk.Entry:
+            row = tk.Frame(volc_box, bg=BG)
+            row.pack(fill="x", padx=18, pady=(0, 4))
+            tk.Label(row, text=label, bg=BG, fg=MUTED, font=self.font_small, width=7, anchor="w").pack(side="left")
+            ent = tk.Entry(row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                           show=show, highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP)
+            ent.insert(0, value or "")
+            ent.pack(side="left", fill="x", expand=True, ipady=3)
+            return ent
+
+        volc_appid_e = _volc_row("AppID", self.cfg.get("voice.volc.appid", ""))
+        volc_token_e = _volc_row("Token", self.cfg.get("voice.volc.access_token", ""), show="•")
+        show_token = tk.BooleanVar(value=False)
+        tk.Checkbutton(volc_box, text="显示 Token", variable=show_token, command=lambda: volc_token_e.configure(
+            show="" if show_token.get() else "•"), bg=BG, fg=MUTED, selectcolor=PANEL2,
+            activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=14)
+        tk.Label(volc_box, text="豆包/小智同款音色必填：火山引擎控制台 → 语音技术 → 应用管理 里的 AppID 和 Access Token。"
+                                "填好选音色点「试听」验证；AppID 没被授权大模型音色时，控制台开通或把音色换成普通版。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18, pady=(0, 2))
+
+        voice_row = tk.Frame(body, bg=BG)
+        voice_row.pack(fill="x", padx=18, pady=(0, 4))
+        tk.Label(voice_row, text="音色", bg=BG, fg=MUTED, font=self.font_small).pack(side="left")
+        vbox = ttk.Combobox(voice_row)
+        vbox.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        def refresh_voices(_e=None):
+            eng = _engine_key(ebox.get())
+            if eng == "volc":
+                items = VOLC_VOICES
+                cur = self.cfg.get("voice.volc.voice", VOLC_VOICES[0][0])
+                volc_box.pack(fill="x", padx=0, pady=(0, 2), before=voice_row)
+                body.after_idle(_body_fit)
+            elif eng == "sapi":
+                volc_box.pack_forget()
+                body.after_idle(_body_fit)
+                items = [("", "系统默认中文女声（离线）")]
+                cur = ""
+            else:
+                volc_box.pack_forget()
+                body.after_idle(_body_fit)
+                items = EDGE_VOICES
+                cur = self.cfg.get("voice.voice", EDGE_VOICES[0][0])
+            ids = [v for v, _ in items]
+            vbox.configure(values=[f"{label}  ({v})" if v else label for v, label in items])
+            if cur in ids:
+                vbox.current(ids.index(cur))
+            else:
+                vbox.set(cur)
+            vbox.configure(state="normal" if eng == "volc" else "readonly")
+
+        refresh_voices()
+        ebox.bind("<<ComboboxSelected>>", refresh_voices)
+
+        rate_row = tk.Frame(body, bg=BG)
+        rate_row.pack(fill="x", padx=18, pady=4)
+        tk.Label(rate_row, text="语速", bg=BG, fg=MUTED, font=self.font_small).pack(side="left")
+        rbox = ttk.Combobox(rate_row, values=["-20%", "-10%", "+0%", "+5%", "+10%", "+20%"], state="readonly", width=8)
+        rbox.set(self.cfg.get("voice.rate", "+5%"))
+        rbox.pack(side="left", padx=8)
+        tk.Label(rate_row, text="音调", bg=BG, fg=MUTED, font=self.font_small).pack(side="left", padx=(12, 0))
+        pbox = ttk.Combobox(rate_row, values=["-10Hz", "+0Hz", "+8Hz", "+15Hz"], state="readonly", width=8)
+        pbox.set(self.cfg.get("voice.pitch", "+0Hz"))
+        pbox.pack(side="left", padx=8)
+
+        note = tk.Label(body, text="", bg=BG, fg=MUTED, font=self.font_small,
+                        wraplength=int(400 * self.scale), justify="left")
+        note.pack(anchor="w", padx=18)
+
+        def apply_voice_fields() -> str:
+            eng = _engine_key(ebox.get())
+            self.cfg.set("voice.engine", eng)
+            self.cfg.set("voice.rate", rbox.get())
+            self.cfg.set("voice.pitch", pbox.get())
+            self.cfg.set("voice.volc.appid", volc_appid_e.get().strip())
+            self.cfg.set("voice.volc.access_token", volc_token_e.get().strip())
+            vid = _voice_id(vbox.get())
+            if eng == "volc":
+                self.cfg.set("voice.volc.voice", vid)
+            elif eng == "edge":
+                self.cfg.set("voice.voice", vid)
+            return eng
+
+        def preview():
+            apply_voice_fields()
+            note.configure(text="合成中…", fg=MUTED)
+
+            def done(path, err: str, eng_used: str) -> None:
+                if path and not err:
+                    note.configure(text="可以了，正在播。", fg=GREEN)
+                    self.speaker.say(self._test_voice_text(), interrupt=True)
+                elif path:
+                    name = {"edge": "Edge 语音", "sapi": "系统语音"}.get(eng_used, eng_used)
+                    note.configure(text=f"主引擎不行：{err}\n已用「{name}」顶着，正在播。", fg=WARN)
+                    self.speaker.say(self._test_voice_text(), interrupt=True)
+                else:
+                    note.configure(text=f"全部失败：{err}", fg=WARN)
+
+            def work():
+                try:
+                    path = self.speaker.synthesize(self._test_voice_text())
+                    res = (path, self.speaker.last_error, self.speaker.last_engine)
+                except Exception as e:  # noqa: BLE001
+                    res = (None, str(e), "")
+                win.after(0, lambda: done(*res))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        btn_row = tk.Frame(body, bg=BG)
+        btn_row.pack(anchor="w", padx=18, pady=(2, 6))
+        tk.Button(btn_row, text="试听", command=preview, bg="#0f3346", fg=CYAN, relief="flat",
+                  font=self.font_small, cursor="hand2").pack(side="left")
+
+        section("语音识别")
+        stt_row = tk.Frame(body, bg=BG)
+        stt_row.pack(fill="x", padx=18, pady=2)
+        tk.Label(stt_row, text="识别语言", bg=BG, fg=MUTED, font=self.font_small).pack(side="left")
+        sbox = ttk.Combobox(stt_row, values=["zh-CN", "zh-TW", "en-US"], state="readonly", width=8)
+        sbox.set(self.cfg.get("stt.culture", "zh-CN"))
+        sbox.pack(side="left", padx=8)
+
+        section("界面")
+        mode_row = tk.Frame(body, bg=BG)
+        mode_row.pack(fill="x", padx=18, pady=(2, 4))
+        tk.Label(mode_row, text="风格", bg=BG, fg=MUTED, font=self.font_small).pack(side="left")
+        mode_vals = ["HUD（科幻面板）", "沉浸式（剧本对白）"]
+        mbox = ttk.Combobox(mode_row, values=mode_vals, state="readonly")
+        mbox.current(0 if self.mode == "hud" else 1)
+        mbox.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        top_var = tk.BooleanVar(value=bool(self.cfg.get("ui.always_on_top", False)))
+        tk.Checkbutton(body, text="总在最前", variable=top_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(6, 0))
+        orb_var = tk.BooleanVar(value=bool(self.cfg.get("ui.orb_low_power", False)))
+        tk.Checkbutton(body, text="低功耗模式（脑图减速，省电）", variable=orb_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16)
+        awake_var = tk.BooleanVar(value=bool(self.cfg.get("awakening.every_time", False)))
+        tk.Checkbutton(body, text="每次启动都完整觉醒", variable=awake_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(0, 6))
+
+        def save():
+            org_v = org_e.get().strip() or DEFAULT_ORG
+            email_v = email_e.get().strip()
+            code_v = auth_e.get().strip()
+            kb_new = kb_e.get().strip().strip('"') or DEFAULT_KB_ROOT
+            if email_v and "@" not in email_v:
+                messagebox.showwarning("邮箱格式不对", f"工作邮箱看起来不像邮箱：\n{email_v}", parent=win)
+                return
+            if not Path(kb_new).exists():
+                messagebox.showwarning("路径不存在", f"找不到工作资料文件夹：\n{kb_new}\n\n请检查盘符 / 网络连接后再保存。", parent=win)
+                return
+            old_root = self.cfg.get("kb.root", DEFAULT_KB_ROOT) or ""
+            root_changed = os.path.normcase(os.path.normpath(str(old_root))) != os.path.normcase(os.path.normpath(kb_new))
+
+            self.cfg.set("agent_name", name_e.get().strip() or DEFAULT_AGENT_NAME)
+            self.cfg.set("user_name", user_e.get().strip())
+            self.cfg.set("work.org", org_v)
+            self.cfg.set("work.email", email_v)
+            self.cfg.set("work.email_auth_code", code_v)
+            self.cfg.set("llm.base_url", base_e.get().strip())
+            self.cfg.set("llm.model", model_e.get().strip() or "deepseek-chat")
+            self.cfg.set("llm.api_key", key_e.get().strip())
+            self.cfg.set("kb.root", kb_new)
+            apply_voice_fields()
+            self.cfg.set("stt.culture", sbox.get())
+            self.cfg.set("ui.always_on_top", bool(top_var.get()))
+            self.cfg.set("ui.orb_low_power", bool(orb_var.get()))
+            self.cfg.set("awakening.every_time", bool(awake_var.get()))
+            new_mode = "hud" if mbox.current() == 0 else "script"
+            mode_changed = new_mode != self.mode
+            self.cfg.set("ui.mode", new_mode)
+            try:
+                self.orb.interval = 140 if orb_var.get() else 70
+            except Exception:
+                pass
+            self.root.attributes("-topmost", bool(top_var.get()))
+            self.cfg.save()
+            self.agent_name = self.cfg.get("agent_name", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME
+            # 工作信息同步：memory.json（recall 可查）+ 工作台起草用的单位/邮箱
+            try:
+                if hasattr(self.brain, "tools") and hasattr(self.brain.tools, "sync_memory_from_config"):
+                    self.brain.tools.sync_memory_from_config()
+            except Exception:
+                pass
+            try:
+                if self.desk is not None:
+                    self.desk.DEPT = org_v
+                    self.desk.SIGN = re.sub(r"(信息部|信息中心|电教馆|教研室|教研部|办公室)$", "", org_v) or org_v
+                    if email_v:
+                        self.desk.EMAIL = email_v
+            except Exception:
+                pass
+            self.brain.set_memory()
+            self.root.title(f"{self.agent_name} · DIGI OS")
+            try:
+                self.hud.itemconfigure("name", text=self.agent_name)
+            except Exception:
+                pass
+            # 工作资料文件夹变化 → 更新根目录并自动重建索引
+            if root_changed and self.kb is not None:
+                try:
+                    self.kb.root = Path(kb_new)
+                    self.kb.meta, self.kb.chunks, self.kb.stats_data = [], [], {}
+                    self.kb._postings = None
+                    self.root.after(200, self.rebuild_kb)
+                except Exception:
+                    pass
+            self.set_status("配置已保存", GREEN)
+            if mode_changed:
+                messagebox.showinfo("界面风格已切换", f"重开一次{self.agent_name}就会换成新样式。", parent=win)
+            win.destroy()
+
+        tk.Button(btns, text="保存", command=save, bg="#0f3346", fg=CYAN, relief="flat",
+                  font=self.font_body, cursor="hand2", width=10).pack(side="right")
+        tk.Button(btns, text="取消", command=win.destroy, bg=PANEL2, fg=MUTED, relief="flat",
+                  font=self.font_body, cursor="hand2", width=8).pack(side="right", padx=8)
+
+        def fit():
+            win.update_idletasks()
+            _, _, ww, wh = winapi.work_area()
+            w = min(int(450 * self.scale), max(330, ww - 80))
+            h = min(int(740 * self.scale), max(420, wh - 40))
+            win.geometry(f"{w}x{h}+{max(0, (ww - w) // 2)}+{max(0, (wh - h) // 3)}")
+
+        win.after(30, fit)
+
+
+def _voice_id(label: str) -> str:
+    if "(" in label and label.rstrip().endswith(")"):
+        return label.rsplit("(", 1)[1].rstrip(")")
+    return label
+
+
+def _engine_key(label: str) -> str:
+    if "火山" in label or "豆包" in label:
+        return "volc"
+    if "本地" in label:
+        return "sapi"
+    return "edge"

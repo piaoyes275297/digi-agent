@@ -1,0 +1,36 @@
+# ===== 运行数据（含本机凭据、日志、缓存、资料索引、台账、待办、产出，绝不入库）=====
+/data/
+/output/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ===== 编辑器 / 系统 =====
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ===== 授权与密钥（发证工具、私钥、客户台账，永不入库）=====
+*.pem
+*.key
+*.lic
+*.fang
+licenses_ledger.csv
+授权码*.csv
+tools/license_issue.py
+
+# ===== 设置页预览图（含本机邮箱示例，不纳入版本库）=====
+/assets/preview_settings.png
+/assets/preview_settings.miora
+
+# ===== 临时文件 / 打包产物 =====
+*.tmp
+*.log
+*.zip
+*.rar

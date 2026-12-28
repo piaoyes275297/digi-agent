@@ -1,0 +1,976 @@
+"""工具层：桌面操作 + 科室日常工作工具。
+
+所有工具返回给大模型看的中文结果字符串；会产出文件的工具把成品登记到
+self.outputs，界面在回复后弹出文件卡片。
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote
+
+from . import appscan, docgen, winapi
+from .config import DEFAULT_KB_ROOT, DEFAULT_ORG
+from .logs import data_dir
+from .worktools import WorkDesk
+
+log = logging.getLogger("tools")
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+DANGEROUS = re.compile(
+    r"(rm\s+-rf|del\s+/[sq]|format\s+[a-z]:|rd\s+/s|rmdir\s+/s|"
+    r"remove-item.*-recurse|clear-disk|diskpart|"
+    r"shutdown|restart-computer|stop-computer|"
+    r"reg\s+delete|remove-itemproperty|"
+    r"takeown|icacls.*/reset|"
+    r"net\s+user.*/delete|vssadmin\s+delete)",
+    re.I,
+)
+
+MEMORY_FILE = data_dir() / "memory.json"
+SHOT_DIR = data_dir() / "screenshots"
+
+
+def _expand(path: str) -> str:
+    p = os.path.expandvars(os.path.expanduser((path or "").strip().strip('"')))
+    return p
+
+
+def _ps(script: str, timeout: int = 60) -> tuple[int, str]:
+    try:
+        p = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script],
+            capture_output=True, timeout=timeout, creationflags=_NO_WINDOW,
+        )
+        out = p.stdout.decode("utf-8", "replace").strip()
+        err = p.stderr.decode("utf-8", "replace").strip()
+        return p.returncode, (out or err)
+    except subprocess.TimeoutExpired:
+        return -1, "命令超时了"
+    except Exception as e:  # noqa: BLE001
+        return -2, str(e)
+
+
+def _fn(name: str, desc: str, props: dict, required: list[str] | None = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": required or []},
+        },
+    }
+
+
+SCHEMA: list[dict] = [
+    # ---------------- 工作工具 ----------------
+    _fn("search_archive", "在资料库（Z:\\信息部工作，全部资料）中检索正文。写材料、查数据、找依据前先用它。返回相关段落与文件。",
+        {"query": {"type": "string", "description": "检索关键词，如「2026年精品课获奖」「正版化采购数量」"},
+         "year": {"type": "string", "description": "限定年份，如 2026，可空"},
+         "top_k": {"type": "integer", "description": "返回条数，默认 6"}}, ["query"]),
+    _fn("ask_archive", "向资料库提问，返回带出处的要点摘要（本地检索）。适合快速查事实。",
+        {"question": {"type": "string", "description": "问题，如「2025年精品课拿了多少省级奖」"}}, ["question"]),
+    _fn("read_document", "读取资料库中某份文档的正文内容，path 可以是资料库相对路径或绝对路径。",
+        {"path": {"type": "string", "description": "文档相对路径（如 2026年工作/xxx.docx）或绝对路径"}}, ["path"]),
+    _fn("list_archive_files", "按文件名/路径查找资料库里的任意文件（含表格、照片、压缩包）。",
+        {"keyword": {"type": "string", "description": "文件名关键词"}, "year": {"type": "string", "description": "限定年份，可空"},
+         "limit": {"type": "integer", "description": "最多返回条数，默认 20"}}, ["keyword"]),
+    _fn("archive_stats", "查看资料库概况：文件总数、已解析文档数、按年份分布、最近入库文件。", {}),
+    _fn("write_material", "按公文模板起草一份材料初稿并导出 Word。kind 可选：通知、方案、工作计划、工作总结、汇报材料、讲话稿、新闻稿。适合需要快速成稿；若要精雕细琢，请自己写好全文后调用 export_document。",
+        {"kind": {"type": "string", "description": "通知/方案/工作计划/工作总结/汇报材料/讲话稿/新闻稿"},
+         "topic": {"type": "string", "description": "主题，如「2026年国家智慧教育平台教师数字素养提升实践活动」"},
+         "points": {"type": "string", "description": "补充要点，可空；多条用换行分隔"}}, ["kind", "topic"]),
+    _fn("export_document", "把成稿导出为规范公文排版的 Word（.docx），保存到产出目录并展示给用户。适合在你自己撰写完整正文后调用。",
+        {"title": {"type": "string", "description": "公文标题"},
+         "content": {"type": "string", "description": "正文全文（可含 一、/（一）/1. 等层级；无需写落款单位与日期）"},
+         "with_sign": {"type": "boolean", "description": "是否自动加落款单位和日期，默认 true"},
+         "doc_type": {"type": "string", "description": "类型标签，如 通知/方案/总结，用于文件名"}}, ["title", "content"]),
+    _fn("add_ledger", "往工作台账（流水账）里记一条工作。",
+        {"content": {"type": "string", "description": "工作内容"}, "date": {"type": "string", "description": "日期 YYYY-MM-DD 或 今天/昨天，可空默认今天"},
+         "category": {"type": "string", "description": "类别：培训/听课指导/科创竞赛/平台应用/会议/材料/其他"}, "owner": {"type": "string", "description": "负责人，可空"}}, ["content"]),
+    _fn("list_ledger", "查询工作台账记录。",
+        {"year": {"type": "string", "description": "年份，可空"}, "month": {"type": "string", "description": "月份 1-12，可空"},
+         "keyword": {"type": "string", "description": "关键词，可空"}}),
+    _fn("export_ledger", "把工作台账导出成 Word 表格《工作流水账》。",
+        {"year": {"type": "string", "description": "年份，默认今年"}, "month": {"type": "string", "description": "月份，可空表示全年"}}),
+    _fn("list_emails", "查看工作邮箱的邮件列表（用设置页里保存的工作邮箱 + 授权码自动连接 IMAP，无需再问授权码）。"
+                       "查有没有新邮件、看收件箱、找某人来信、查已发送都用它。返回时间、发件人、主题、UID、是否未读。",
+        {"folder": {"type": "string", "description": "文件夹：收件箱（默认）/已发送/草稿箱/垃圾箱/已删除"},
+         "limit": {"type": "integer", "description": "最多返回几封，默认 10，最大 50"},
+         "unread_only": {"type": "boolean", "description": "只看未读，默认 false"},
+         "keyword": {"type": "string", "description": "按发件人/主题关键词过滤，可空"}}),
+    _fn("read_email", "读取某一封邮件的正文和附件清单。uid 取自上一步 list_emails 的结果；"
+                      "save_attachments=true 时把附件存到产出目录并展示。",
+        {"uid": {"type": "string", "description": "邮件 UID（list_emails 返回的 UID）"},
+         "folder": {"type": "string", "description": "文件夹，默认 收件箱"},
+         "save_attachments": {"type": "boolean", "description": "是否保存附件到产出目录，默认 false"}}, ["uid"]),
+    _fn("send_email", "用设置页里的工作邮箱发邮件（SMTP，发送前会弹确认）。正文为纯文本，附件传本机文件路径（多个用分号隔开）。"
+                      "发之前先把收件人、主题、正文、附件跟用户核对清楚。",
+        {"to": {"type": "string", "description": "收件人邮箱，多个用分号或逗号隔开"},
+         "subject": {"type": "string", "description": "邮件主题"},
+         "body": {"type": "string", "description": "邮件正文（纯文本）"},
+         "cc": {"type": "string", "description": "抄送邮箱，可空"},
+         "attachments": {"type": "string", "description": "附件路径，多个用分号隔开，可空"}}, ["to", "subject", "body"]),
+    _fn("add_todo", "添加一条工作待办，可带截止时间（支持 明天/周五/12月30日/2026-12-31）。",
+        {"text": {"type": "string", "description": "待办事项"}, "due": {"type": "string", "description": "截止时间，可空"},
+         "priority": {"type": "string", "description": "普通/重要/紧急，可空"}}, ["text"]),
+    _fn("list_todos", "查看待办清单。", {"include_done": {"type": "boolean", "description": "是否包含已完成，默认 false"}}),
+    _fn("complete_todo", "把某条待办标记为完成（传编号或关键词）。",
+        {"ident": {"type": "string", "description": "待办编号（如 3）或关键词"}}, ["ident"]),
+    _fn("work_brief", "生成今日工作简报：待办、台账、年度重点工作参考、资料库状态。", {}),
+    _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
+        {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
+    _fn("edit_table", "填写/修改 Excel 表格的单元格并保存回原文件（自动先备份）。改之前先用 summarize_table 看清行列位置；"
+                      "cells 是 {单元格坐标: 新内容} 的对象，例如 {\"C5\": \"正文\", \"D5\": \"…\"}；支持 .xlsx 和旧版 .xls。",
+        {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"},
+         "cells": {"type": "object", "description": "要写入的单元格：键为坐标如 C5，值为文本", "additionalProperties": {"type": "string"}},
+         "sheet": {"type": "string", "description": "工作表名或序号（1 起），默认第一个"}}, ["path", "cells"]),
+    _fn("search_music", "在线搜索歌曲（网易云音乐曲库），返回歌名、歌手、时长，并标明是[免费]还是[VIP/付费]。"
+                        "只是想找歌/看有没有免费版本时用；要直接听歌用 play_music。",
+        {"keyword": {"type": "string", "description": "歌名、歌手或风格，如「轻音乐」「周杰伦」「晴天」"},
+         "limit": {"type": "integer", "description": "返回条数，默认 8，最多 20"}}, ["keyword"]),
+    _fn("play_music", "播放音乐：自动联网搜索免费歌曲并后台播放（只播免费可播的，VIP/付费会自动跳过换成免费版本/翻唱）。"
+                      "用户说放首歌、来点音乐、听歌、放某歌手的歌都用它。默认只放一首、播完自动停；"
+                      "只有用户明确要求连续播放/循环播放/单曲循环时才传 mode=list/loop/one。不影响说话和干活。",
+        {"query": {"type": "string", "description": "歌名/歌手/风格，如「周杰伦」「轻音乐」「治愈钢琴」；留空或「随便」则自动挑轻音乐"},
+         "mode": {"type": "string", "description": "播放模式：single 只放一首播完自动停（默认）；list 顺序连播放完这一轮停；loop 循环连播；one 单曲循环。用户没明说就连 single 或留空",
+                  "enum": ["single", "list", "loop", "one"]}}),
+    _fn("music_control", "控制正在播放的音乐：pause 暂停、resume 继续（播完后再继续会重播这首）、stop 停止、next 下一首、status 看正在放什么；"
+                         "single 只放一首、list 顺序连播、loop 循环连播、one 单曲循环（切换当前播放模式）。",
+        {"action": {"type": "string", "description": "pause / resume / stop / next / status / single / list / loop / one",
+                    "enum": ["pause", "resume", "stop", "next", "status", "single", "list", "loop", "one"]}}, ["action"]),
+    # ---------------- 桌面工具 ----------------
+    _fn("open_app", "打开电脑上已安装的程序。支持模糊名字，例如「微信」「chrome」「计算器」「剪映」。",
+        {"name": {"type": "string", "description": "程序名称"}}, ["name"]),
+    _fn("list_installed_apps", "列出这台电脑装了哪些程序，可按关键词过滤。", {"keyword": {"type": "string", "description": "过滤关键词，可空"}}),
+    _fn("close_app", "关闭正在运行的窗口/程序（按窗口标题或进程名匹配）。", {"name": {"type": "string", "description": "窗口标题或程序名关键词"}}, ["name"]),
+    _fn("list_windows", "列出当前打开着的窗口。", {}),
+    _fn("open_path", "用系统默认方式打开文件、文件夹或任意 URI。",
+        {"path": {"type": "string", "description": "文件/文件夹路径或 URI"}}, ["path"]),
+    _fn("open_url", "在默认浏览器打开网址，或搜索关键词。", {"target": {"type": "string", "description": "网址或要搜索的内容"}}, ["target"]),
+    _fn("search_files", "按文件名在用户目录、工作区和资料库中找文件。",
+        {"query": {"type": "string", "description": "文件名关键词"}, "root": {"type": "string", "description": "搜索起点，可空"}}, ["query"]),
+    _fn("screenshot", "截取整个屏幕并存成图片，然后打开给用户看。", {}),
+    _fn("type_text", "把一段文字输入到当前获得焦点的窗口里。", {"text": {"type": "string", "description": "要输入的文字"}}, ["text"]),
+    _fn("press_hotkey", "按一次组合键，例如 ctrl+s、alt+tab、win+d、ctrl+shift+esc。",
+        {"keys": {"type": "string", "description": "组合键，用 + 连接"}}, ["keys"]),
+    _fn("set_volume", "调整系统音量或静音。",
+        {"action": {"type": "string", "enum": ["up", "down", "mute", "level"]}, "level": {"type": "integer", "description": "action=level 时的目标音量 0-100"}}, ["action"]),
+    _fn("run_command", "执行一条 PowerShell 命令。仅在其他工具做不到时使用；破坏性命令会被拦下来确认。",
+        {"command": {"type": "string", "description": "PowerShell 命令"}, "timeout": {"type": "integer", "description": "超时秒数，默认 60"}}, ["command"]),
+    _fn("list_dir", "列出一个目录里的文件和子目录。", {"path": {"type": "string", "description": "目录路径"}}, ["path"]),
+    _fn("read_file", "读取文本文件内容（最多 8000 字）。", {"path": {"type": "string", "description": "文件路径"}}, ["path"]),
+    _fn("write_file", "写入文本文件（覆盖原内容），父目录会自动创建。资料库原件不可写。",
+        {"path": {"type": "string", "description": "文件路径"}, "content": {"type": "string", "description": "要写入的完整内容"}}, ["path", "content"]),
+    _fn("delete_path", "删除文件或空文件夹（需要用户确认）。", {"path": {"type": "string", "description": "要删除的路径"}}, ["path"]),
+    _fn("get_time", "取得现在的日期、时间和星期。", {}),
+    _fn("clipboard", "读或写系统剪贴板。",
+        {"action": {"type": "string", "enum": ["get", "set"]}, "text": {"type": "string", "description": "action=set 时要复制的文字"}}, ["action"]),
+    _fn("remember", "记住一件关于用户的事（偏好、习惯、常用路径），以后能想起来。",
+        {"key": {"type": "string", "description": "简短标签"}, "value": {"type": "string", "description": "内容"}}, ["key", "value"]),
+    _fn("recall", "回想之前记住的事；不传 key 就全部列出来。", {"key": {"type": "string", "description": "标签，可空"}}),
+    _fn("show_desktop", "显示桌面（最小化所有窗口）。", {}),
+    _fn("lock_screen", "锁屏。", {}),
+]
+
+
+class Tools:
+    def __init__(self, config, catalog: list[dict] | None = None,
+                 confirm: Callable[[str, str], bool] | None = None,
+                 kb=None, desk: WorkDesk | None = None):
+        self.cfg = config
+        self.catalog = catalog or []
+        self._confirm = confirm or (lambda t, d: True)
+        self.kb = kb
+        self.desk = desk or WorkDesk(config, kb)
+        root_txt = str(kb.root) if kb is not None else str((config.get("kb.root", DEFAULT_KB_ROOT) if config else DEFAULT_KB_ROOT))
+        self.schema = copy.deepcopy(SCHEMA)
+        for item in self.schema:
+            fn = item.get("function", {})
+            if isinstance(fn.get("description"), str):
+                fn["description"] = fn["description"].replace("Z:\\信息部工作", root_txt)
+        self.activity: list[str] = []
+        self.outputs: list[dict] = []
+        self.restricted = False
+
+    # ------------------------------------------------------------ 调度
+
+    def dispatch(self, name: str, args: dict[str, Any]) -> str:
+        fn = getattr(self, f"_t_{name}", None)
+        if fn is None:
+            return f"没有这个工具：{name}"
+        try:
+            result = fn(**(args or {})) if isinstance(args, dict) else fn()
+            note = f"{name}({json.dumps(args or {}, ensure_ascii=False)[:120]})"
+            self.activity.append(note)
+            log.info("tool %s -> %s", note, str(result)[:200])
+            return str(result)
+        except TypeError as e:
+            return f"参数不对：{e}"
+        except Exception as e:  # noqa: BLE001
+            log.exception("tool %s failed", name)
+            return f"出错了：{e}"
+
+    def pop_outputs(self) -> list[dict]:
+        out, self.outputs = self.outputs[:], []
+        return out
+
+    def _rel_or_abs(self, path: str) -> Path:
+        p = _expand(path)
+        cand = Path(p)
+        if cand.exists() or cand.is_absolute():
+            return cand
+        if self.kb is not None:
+            c2 = self.kb.root / p
+            if c2.exists():
+                return c2
+        return cand
+
+    def _in_archive(self, p: Path) -> bool:
+        try:
+            root = (self.kb.root if self.kb is not None else Path(DEFAULT_KB_ROOT)).resolve()
+            return root in p.resolve().parents or p.resolve() == root
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ 工作工具
+
+    def _t_search_archive(self, query: str = "", year: str = "", top_k: int = 6) -> str:
+        if self.kb is None:
+            return "资料库还没接上。"
+        hits = self.kb.search(query, year=year or None, top_k=int(top_k or 6))
+        if not hits:
+            files = self.kb.find_files(query, year=year or None, limit=8)
+            if files:
+                return "没有正文命中，但找到这些相关文件：\n" + "\n".join(
+                    f"- {f['rel']}（{f['size'] // 1024}KB）" for f in files)
+            return f"资料库里没找到和「{query}」相关的内容。"
+        lines = [f"在资料库找到 {len(hits)} 段相关内容（{self.kb.root}）："]
+        for i, h in enumerate(hits, 1):
+            lines.append(f"[{i}] {h['name']}｜{h['year']}｜{h['cat']}｜相关性 {h['score']}\n路径：{h['rel']}\n内容：{h['text'][:480]}")
+        return "\n\n".join(lines)
+
+    def _t_ask_archive(self, question: str = "") -> str:
+        if self.kb is None:
+            return "资料库还没接上。"
+        text, _ = self.kb.answer(question)
+        return text
+
+    def _t_read_document(self, path: str = "") -> str:
+        p = self._rel_or_abs(path)
+        rel = None
+        if self.kb is not None:
+            try:
+                rel = str(p.resolve().relative_to(self.kb.root.resolve())).replace("\\", "/")
+            except Exception:
+                rel = None
+        if rel:
+            txt = self.kb.doc_text(rel, max_chars=7000)
+        elif p.exists() and p.is_file():
+            from .kb import extract_text
+            txt = extract_text(p)[:7000]
+        else:
+            return f"找不到文档：{path}"
+        if not txt:
+            return f"《{p.name}》里没抽出正文（可能是扫描件、图片或旧版 doc 格式）。"
+        return f"《{p.name}》正文（节选）：\n{txt}"
+
+    def _t_list_archive_files(self, keyword: str = "", year: str = "", limit: int = 20) -> str:
+        if self.kb is None:
+            return "资料库还没接上。"
+        files = self.kb.find_files(keyword, year=year or None, limit=int(limit or 20))
+        if not files:
+            return f"资料库里没有文件名包含「{keyword}」的文件。"
+        lines = [f"找到 {len(files)} 个文件："]
+        for f in files:
+            lines.append(f"- {f['rel']}（{f['year']} · {f['size'] // 1024}KB）")
+        return "\n".join(lines)
+
+    def _t_archive_stats(self) -> str:
+        if self.kb is None:
+            return "资料库还没接上。"
+        st = self.kb.stats()
+        years = "、".join(f"{k}年{v}份" for k, v in (st.get("by_year") or {}).items())
+        recent = self.kb.recent(4)
+        lines = [f"资料库根目录：{st.get('root')}",
+                 f"文件总数 {st.get('files')} 份（{st.get('size_gb')} GB），可解析文档 {st.get('docs_total')} 篇，已入库正文 {st.get('docs_indexed')} 篇 / {st.get('chunks')} 个段落。",
+                 f"年份分布：{years}", "最近更新的文件："]
+        for f in recent:
+            lines.append(f"- {f['name']}（{datetime.fromtimestamp(f['mtime']):%Y-%m-%d} · {f['cat']}）")
+        return "\n".join(lines)
+
+    def _t_write_material(self, kind: str = "通知", topic: str = "", points: str = "") -> str:
+        title, path, body = self.desk.draft(kind, topic, points)
+        self.outputs.append({"kind": "docx", "title": title, "path": path, "sub": f"{kind} · Word 初稿"})
+        return (f"已起草《{title}》并导出 Word：{path}\n正文：\n{body[:1400]}\n"
+                f"（提示：文中【待补充】处需按实际情况填写。）")
+
+    def _t_export_document(self, title: str = "", content: str = "", with_sign: bool = True,
+                           doc_type: str = "材料") -> str:
+        if not (title or "").strip() or not (content or "").strip():
+            return "标题和正文都不能为空。"
+        path = docgen.unique_path(doc_type or "材料", title)
+        docgen.build_docx(title, content, path, with_sign=bool(with_sign))
+        self.outputs.append({"kind": "docx", "title": title, "path": str(path),
+                             "sub": f"{doc_type} · 已按公文版式排版"})
+        return f"已导出 Word：{path}（{len(content)} 字，{doc_type}）"
+
+    def _t_add_ledger(self, content: str = "", date: str = "", category: str = "日常工作", owner: str = "") -> str:
+        return self.desk.add_ledger(content, date, category, owner)
+
+    def _t_list_ledger(self, year: str = "", month: str = "", keyword: str = "") -> str:
+        return self.desk.list_ledger(year, month, keyword)
+
+    def _t_export_ledger(self, year: str = "", month: str = "") -> str:
+        res = self.desk.export_ledger(year, month)
+        if self.desk.outputs:
+            self.outputs.extend(self.desk.outputs)
+            self.desk.outputs.clear()
+        return res
+
+    def _t_add_todo(self, text: str = "", due: str = "", priority: str = "普通") -> str:
+        return self.desk.add_todo(text, due, priority)
+
+    def _t_list_todos(self, include_done: bool = False) -> str:
+        return self.desk.list_todos(bool(include_done))
+
+    def _t_complete_todo(self, ident: str = "") -> str:
+        return self.desk.complete_todo(ident)
+
+    def _t_work_brief(self) -> str:
+        return self.desk.work_brief()
+
+    # ------------------------------------------------------------ 邮箱
+
+    def _t_list_emails(self, folder: str = "收件箱", limit: int = 10,
+                        unread_only: bool = False, keyword: str = "") -> str:
+        from . import mailbox
+        try:
+            return mailbox.list_messages(self.cfg, folder=folder, limit=limit,
+                                         unread_only=bool(unread_only), keyword=keyword or "")
+        except mailbox.MailError as e:
+            return str(e)
+
+    def _t_read_email(self, uid: str = "", folder: str = "收件箱", save_attachments: bool = False) -> str:
+        from . import mailbox
+        try:
+            text, atts = mailbox.read_message(self.cfg, uid=uid, folder=folder or "收件箱")
+        except mailbox.MailError as e:
+            return str(e)
+        if not (save_attachments and atts):
+            return text
+        out_dir = data_dir() / "outputs" / "邮件附件" / f"{datetime.now():%Y%m%d-%H%M%S}"
+        saved: list[str] = []
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            used: set[str] = set()
+            for i, a in enumerate(atts, 1):
+                base = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (a.get("name") or f"附件{i}")).strip(" .") or f"附件{i}"
+                name, n = base, 1
+                while name in used:
+                    stem, dot, ext = base.rpartition(".")
+                    name = f"{stem}({n}).{ext}" if dot else f"{base}({n})"
+                    n += 1
+                used.add(name)
+                p = out_dir / name
+                p.write_bytes(a.get("data") or b"")
+                saved.append(str(p))
+                self.outputs.append({"kind": "file", "title": name, "path": str(p), "sub": "邮件附件"})
+        except Exception as e:  # noqa: BLE001
+            return text + f"\n附件保存失败：{e}"
+        return text + "\n已保存附件：" + "；".join(saved)
+
+    def _t_send_email(self, to: str = "", subject: str = "", body: str = "",
+                      cc: str = "", attachments: str = "") -> str:
+        from . import mailbox
+        detail = (f"收件人：{to}\n" + (f"抄送：{cc}\n" if (cc or "").strip() else "")
+                  + f"主题：{subject}\n" + (f"附件：{attachments}\n" if (attachments or "").strip() else "")
+                  + f"正文预览：{(body or '')[:160]}")
+        if not self._confirm("确认发送这封邮件？", detail):
+            return "已取消，邮件没有发出。"
+        try:
+            return mailbox.send_message(
+                self.cfg, to=to, subject=subject, body=body, cc=cc, attachments=attachments,
+                from_name=(self.cfg.get("agent_name", "") or "数字员工") + "·" + (self.cfg.get("work.org", "") or DEFAULT_ORG))
+        except mailbox.MailError as e:
+            return str(e)
+
+    # ------------------------------------------------------------ 音乐
+
+    def _t_search_music(self, keyword: str = "", limit: int = 8) -> str:
+        from . import music
+        try:
+            return music.search_text(keyword, limit=limit)
+        except music.MusicError as e:
+            return str(e)
+
+    def _t_play_music(self, query: str = "", mode: str = "") -> str:
+        from . import music
+        try:
+            return music.play_music(query or "", mode=mode or "")
+        except music.MusicError as e:
+            return str(e)
+
+    def _t_music_control(self, action: str = "status") -> str:
+        from . import music
+        try:
+            return music.music_control(action or "status")
+        except music.MusicError as e:
+            return str(e)
+
+    # ------------------------------------------------------------ 表格读写
+
+    @staticmethod
+    def _table_kind(p: Path) -> str:
+        """按文件头判真实格式：zip→xlsx；OLE(D0CF11E0)→旧版 xls（哪怕扩展名写成了 .xlsx）。"""
+        try:
+            with open(p, "rb") as f:
+                head = f.read(8)
+            if head[:4] == b"PK\x03\x04":
+                return "xlsx"
+            if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                return "xls"
+        except Exception:
+            pass
+        return "xlsx" if p.suffix.lower() in (".xlsx", ".xlsm") else "xls"
+
+    @staticmethod
+    def _mismatch_note(p: Path, kind: str) -> str:
+        ext = p.suffix.lower()
+        if kind == "xls" and ext in (".xlsx", ".xlsm"):
+            return f"（注意：扩展名是 {ext}，实际是旧版 .xls 格式，已按 xls 处理）"
+        if kind == "xlsx" and ext == ".xls":
+            return "（注意：扩展名是 .xls，实际是 .xlsx 格式，已按 xlsx 处理）"
+        return ""
+
+    @staticmethod
+    def _pick_xlsx_sheet(wb, sheet: str):
+        sheets = wb.worksheets
+        if not sheets:
+            return None
+        s = str(sheet or "").strip()
+        if not s:
+            return wb.active or sheets[0]
+        if s.isdigit():
+            i = int(s)
+            if 1 <= i <= len(sheets):
+                return sheets[i - 1]
+            if i == 0:
+                return sheets[0]
+            return None
+        for ws in sheets:
+            if ws.title == s:
+                return ws
+        for ws in sheets:
+            if s in ws.title:
+                return ws
+        return None
+
+    @staticmethod
+    def _pick_xls_sheet(rb, sheet: str):
+        names = rb.sheet_names()
+        if not names:
+            return None
+        s = str(sheet or "").strip()
+        if not s:
+            return rb.sheet_by_index(0)
+        if s.isdigit():
+            i = int(s)
+            if 1 <= i <= len(names):
+                return rb.sheet_by_index(i - 1)
+            if i == 0:
+                return rb.sheet_by_index(0)
+            return None
+        for n in names:
+            if n == s:
+                return rb.sheet_by_name(n)
+        for n in names:
+            if s in n:
+                return rb.sheet_by_name(n)
+        return None
+
+    def _t_summarize_table(self, path: str = "") -> str:
+        p = self._rel_or_abs(path)
+        if not p.exists():
+            return f"找不到表格：{path}"
+        kind = self._table_kind(p)
+        note = self._mismatch_note(p, kind)
+        tip = "要填写/修改：直接调用 edit_table(path=…, cells={\"C5\": \"内容\", …})，会写回原文件并自动备份。"
+        try:
+            if kind == "xlsx":
+                import openpyxl  # type: ignore
+                wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+                lines = [f"《{p.name}》共 {len(wb.sheetnames)} 个工作表{note}："]
+                for ws in wb.worksheets[:4]:
+                    rows = []
+                    for i, row in enumerate(ws.iter_rows(values_only=True)):
+                        if i >= 12:
+                            break
+                        cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                        if cells:
+                            rows.append(" | ".join(cells)[:180])
+                    lines.append(f"【{ws.title}】约 {ws.max_row or '?'} 行 × {ws.max_column or '?'} 列")
+                    lines.extend("  " + r for r in rows[:8])
+                wb.close()
+                lines.append(tip)
+                return "\n".join(lines)
+            import xlrd  # type: ignore
+            book = xlrd.open_workbook(str(p))
+            lines = [f"《{p.name}》共 {book.nsheets} 个工作表{note}："]
+            for sh in book.sheets()[:4]:
+                lines.append(f"【{sh.name}】{sh.nrows} 行 × {sh.ncols} 列")
+                for r in range(min(sh.nrows, 12)):
+                    cells = [re.sub(r"\s*\n\s*", " / ", str(c).strip()) for c in sh.row_values(r) if str(c).strip()]
+                    if cells:
+                        lines.append("  " + " | ".join(cells)[:180])
+            lines.append(tip)
+            return "\n".join(lines)
+        except Exception as e:  # noqa: BLE001
+            return f"读表格失败：{e}"
+
+    @staticmethod
+    def _a1_to_rc(kk: str) -> tuple[int, int]:
+        m = re.fullmatch(r"([A-Z]{1,3})([1-9]\d*)", kk)
+        col = 0
+        for ch in m.group(1):
+            col = col * 26 + (ord(ch) - 64)
+        return int(m.group(2)) - 1, col - 1
+
+    def _t_edit_table(self, path: str = "", cells: dict | None = None, sheet: str = "") -> str:
+        if not isinstance(cells, dict) or not cells:
+            return "没收到要写入的单元格：cells 要是 {\"C5\": \"内容\", \"D5\": \"内容\"} 这样的对象。"
+        p = self._rel_or_abs(path)
+        if not p.exists():
+            return f"找不到表格：{path}"
+        if self._in_archive(p):
+            return "资料库原件是只读的，不能改；要改请先复制到资料库外面。"
+        norm: dict[str, str] = {}
+        for k, v in cells.items():
+            kk = re.sub(r"[^A-Za-z0-9]", "", str(k)).upper()
+            if not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,6}", kk):
+                return f"单元格坐标不对：{k}（应形如 C5、D6，列字母+行号）。"
+            norm[kk] = "" if v is None else str(v)
+        kind = self._table_kind(p)
+        note = self._mismatch_note(p, kind)
+        backup_dir = data_dir() / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        bak = backup_dir / f"{p.stem}.{datetime.now().strftime('%Y%m%d_%H%M%S')}{p.suffix}"
+        try:
+            shutil.copy2(p, bak)
+        except Exception as e:  # noqa: BLE001
+            return f"备份原文件失败，为安全起见没动手：{e}"
+        try:
+            if kind == "xlsx":
+                import openpyxl  # type: ignore
+                wb = openpyxl.load_workbook(str(p))
+                ws = self._pick_xlsx_sheet(wb, sheet)
+                if ws is None:
+                    return f"没找到工作表「{sheet}」，现有：{'、'.join(wb.sheetnames)}"
+                for kk, val in norm.items():
+                    ws[kk] = val
+                    if "\n" in val:
+                        ws[kk].alignment = openpyxl.styles.Alignment(
+                            wrap_text=True, vertical="top",
+                            horizontal=ws[kk].alignment.horizontal)
+                wb.save(str(p))
+                sheet_used = ws.title
+            else:
+                sheet_used = self._edit_legacy_xls(p, norm, sheet)
+                if not sheet_used:
+                    return f"没找到工作表「{sheet}」。"
+        except PermissionError:
+            return (f"写不进去：{p.name} 正被 WPS/Excel 打开占用，请先把文件关掉再让我写。"
+                    f"原文件没动，备份在 {bak}。")
+        except Exception as e:  # noqa: BLE001
+            return f"写入失败：{e}（原文件没动，备份在 {bak}）"
+        got = self._read_cells(p, kind, list(norm.keys()), sheet_used)
+        ok = [f"{kk}=「{str(got.get(kk, ''))[:40]}」" for kk in norm]
+        self.outputs.append({"kind": "xlsx", "title": p.name, "path": str(p),
+                             "sub": f"已写入 {len(norm)} 个单元格 · 表格"})
+        return (f"已写入 {len(norm)} 个单元格到《{p.name}》的【{sheet_used}】工作表{note}：\n  "
+                + "；".join(ok) + f"\n原文件已备份：{bak}（已回读校验）")
+
+    def _edit_legacy_xls(self, p: Path, norm: dict[str, str], sheet: str) -> str:
+        """改旧版 .xls：XLRDReader + XLWTWriter 整本复制（保留字体/边框/列宽/行高/合并），
+        再用该单元格原本的 XFStyle 对象写回，样式不会丢。"""
+        import xlrd  # type: ignore
+        import xlwt  # type: ignore
+        from xlutils.filter import XLRDReader, XLWTWriter, process  # type: ignore
+
+        rb = xlrd.open_workbook(str(p), formatting_info=True)
+        rs = self._pick_xls_sheet(rb, sheet)
+        if rs is None:
+            return ""
+        writer = XLWTWriter()
+        process(XLRDReader(rb, p.name), writer)
+        wb = writer.output[0][1]
+        styles = writer.style_list          # 原 XF 序号 -> 新工作簿里的 XFStyle 对象
+        ws = wb.get_sheet(rb.sheet_names().index(rs.name))
+        fallback = xlwt.XFStyle()
+        fallback.alignment.wrap = 1
+        fallback.alignment.vert = xlwt.Alignment.VERT_TOP
+        for kk, val in norm.items():
+            r, c = self._a1_to_rc(kk)
+            orig = rs.cell(r, c).xf_index if (r < rs.nrows and c < rs.ncols) else None
+            style = styles[orig] if (orig is not None and 0 <= orig < len(styles)) else fallback
+            text = str(val)
+            ws.write(r, c, text, style)
+            # 行高：多行文本且原行高不够时调高，免得打开只看到一两行
+            if "\n" in text or len(text) > 30:
+                try:
+                    per_line = max(16, int(rs.computed_column_width(c) / 10.5))
+                    lines = sum(max(1, math.ceil(len(seg) / per_line)) for seg in text.split("\n"))
+                    want = min(409, lines * 15 + 6) * 20
+                    row = ws.row(r)
+                    if (getattr(row, "height", 0) or 0) < want:
+                        row.height = want
+                        row.height_mismatch = True
+                except Exception:
+                    pass
+        tmp = p.with_name(p.name + ".tmp_xls")
+        wb.save(str(tmp))
+        tmp.replace(p)
+        return rs.name
+
+    def _read_cells(self, p: Path, kind: str, keys: list[str], sheet: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        try:
+            if kind == "xlsx":
+                import openpyxl  # type: ignore
+                wb = openpyxl.load_workbook(str(p), data_only=False)
+                ws = self._pick_xlsx_sheet(wb, sheet)
+                for kk in keys:
+                    v = ws[kk].value if ws is not None else None
+                    out[kk] = "" if v is None else str(v)
+                wb.close()
+            else:
+                import xlrd  # type: ignore
+                rb = xlrd.open_workbook(str(p))
+                rs = self._pick_xls_sheet(rb, sheet)
+                for kk in keys:
+                    if rs is None:
+                        out[kk] = ""
+                        continue
+                    r, c = self._a1_to_rc(kk)
+                    out[kk] = str(rs.cell_value(r, c)) if (r < rs.nrows and c < rs.ncols) else ""
+        except Exception:
+            pass
+        return out
+
+    # ------------------------------------------------------------ 桌面：程序
+
+    def _t_open_app(self, name: str = "") -> str:
+        if self.restricted:
+            return "我现在跑在受限权限里，开程序起不来，先在桌面自己点一下吧。"
+        ok, msg, entry = appscan.open_app(self.catalog, name)
+        return msg
+
+    def _t_list_installed_apps(self, keyword: str = "") -> str:
+        if not self.catalog:
+            return "程序目录还没建好，等一下再试。"
+        if keyword:
+            items = appscan.search(self.catalog, keyword, limit=20)
+            if not items:
+                return f"没找到跟「{keyword}」有关的程序。"
+            return "找到这些：" + "、".join(e["name"] for e in items)
+        names = [e["name"] for e in self.catalog]
+        return f"这台电脑收录了 {len(names)} 个程序，前 60 个是：" + "、".join(names[:60])
+
+    def _t_close_app(self, name: str = "") -> str:
+        wins = winapi.list_windows()
+        q = name.strip().lower()
+        hits = [w for w in wins if q in w["title"].lower() or q in (w.get("exe") or "").lower()]
+        if not hits:
+            return f"没找到开着的「{name}」窗口。"
+        for w in hits:
+            winapi.close_window(w["hwnd"])
+        return "已经关掉：" + "、".join(w["title"][:24] for w in hits[:5])
+
+    def _t_list_windows(self) -> str:
+        wins = winapi.list_windows()
+        if not wins:
+            return "现在桌面干干净净，什么窗口都没有。"
+        uniq, seen = [], set()
+        for w in wins:
+            t = w["title"].strip()
+            if t.lower() in seen:
+                continue
+            seen.add(t.lower())
+            uniq.append(f"{t[:36]}（{w.get('exe') or '?'}）")
+        return f"现在开着 {len(uniq)} 个窗口：" + "；".join(uniq[:15])
+
+    # ------------------------------------------------------------ 桌面：打开
+
+    def _t_open_path(self, path: str = "") -> str:
+        p = _expand(path)
+        if not p:
+            return "路径是空的。"
+        if self.restricted:
+            return f"我现在跑在受限权限里，打不开：{p}"
+        before = appscan._snapshot()
+        try:
+            os.startfile(p)
+        except Exception as e:  # noqa: BLE001
+            return f"打不开 {p}：{e}"
+        if appscan._wait_new_window(before, 3.0) or appscan._title_matches(Path(p).stem, appscan._snapshot()[0]):
+            return f"已打开 {p}"
+        return f"{Path(p).name} 已经交给系统打开（没等到新窗口，可能被已开着的程序接走了）。"
+
+    def _t_open_url(self, target: str = "") -> str:
+        t = (target or "").strip()
+        if not t:
+            return "要打开什么？"
+        if self.restricted:
+            return f"我现在跑在受限权限里，浏览器起不来。地址：{t}"
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", t):
+            if "." in t and " " not in t:
+                t = "https://" + t
+            else:
+                t = self.cfg.get("behavior.web_search_engine", "https://www.bing.com/search?q={q}").replace("{q}", quote(t))
+        before = appscan._snapshot()
+        try:
+            os.startfile(t)
+        except Exception as e:  # noqa: BLE001
+            log.info("startfile 失败: %s", e)
+        if appscan._wait_new_window(before, 2.0):
+            return f"浏览器已打开：{t}"
+        for exe in ("chrome.exe", "msedge.exe"):
+            path = self._find_exe(exe)
+            if not path:
+                continue
+            try:
+                subprocess.Popen([path, t])
+            except Exception:
+                continue
+            if appscan._wait_new_window(before, 2.2):
+                return f"浏览器已打开：{t}"
+        return f"浏览器没起来（默认浏览器可能没设好）。地址是 {t}"
+
+    def _find_exe(self, exe: str) -> str:
+        for e in self.catalog:
+            if (e.get("exe") or "").lower() == exe and e.get("kind") == "exe":
+                return e["path"]
+            if e.get("kind") == "shortcut" and (e.get("exe") or "").lower() == exe:
+                t = (e.get("target") or "").strip()
+                if t and Path(t).exists():
+                    return t
+        for base in (r"C:\Program Files", r"C:\Program Files (x86)"):
+            for rel in (f"Google\\Chrome\\Application\\{exe}", f"Microsoft\\Edge\\Application\\{exe}"):
+                p = Path(base) / rel
+                if p.exists():
+                    return str(p)
+        return ""
+
+    # ------------------------------------------------------------ 桌面：文件
+
+    def _t_search_files(self, query: str = "", root: str = "") -> str:
+        q = (query or "").strip()
+        if not q:
+            return "要找什么文件？"
+        found: list[str] = []
+        if not root and self.kb is not None:
+            for f in self.kb.find_files(q, limit=15):
+                found.append(str(self.kb.root / f["rel"]))
+        roots = [root] if root else [str(Path.home()), "E:\\work"]
+        deadline = time.time() + 15
+        for r in roots:
+            if not Path(r).exists() or len(found) >= 25:
+                continue
+            try:
+                for dirpath, dirnames, filenames in os.walk(r):
+                    if time.time() > deadline or len(found) >= 25:
+                        break
+                    dirnames[:] = [d for d in dirnames if not d.startswith((".", "$", "AppData", "node_modules"))][:50]
+                    for f in filenames:
+                        if q.lower() in f.lower():
+                            found.append(os.path.join(dirpath, f))
+                            if len(found) >= 25:
+                                break
+            except Exception:
+                continue
+        if not found:
+            return f"没找到名字里有「{q}」的文件。"
+        return f"找到 {len(found)} 个：\n" + "\n".join(found[:20])
+
+    def _t_list_dir(self, path: str = "") -> str:
+        p = Path(_expand(path or "."))
+        if not p.exists():
+            return f"这个路径不存在：{p}"
+        if not p.is_dir():
+            return f"{p} 不是文件夹。"
+        dirs, files = [], []
+        for child in sorted(p.iterdir(), key=lambda x: x.name.lower())[:200]:
+            try:
+                if child.is_dir():
+                    dirs.append(f"[夹] {child.name}")
+                else:
+                    files.append(f"{child.name} ({child.stat().st_size // 1024}KB)")
+            except Exception:
+                continue
+        return f"{p} 里有 {len(dirs)} 个文件夹、{len(files)} 个文件：\n" + "\n".join(dirs[:40] + files[:80])
+
+    def _t_read_file(self, path: str = "") -> str:
+        p = Path(_expand(path))
+        if not p.exists():
+            return f"找不到文件：{p}"
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except Exception as e:  # noqa: BLE001
+            return f"读不了：{e}"
+        return txt[:8000] + ("\n…（后面还有，先给这么多）" if len(txt) > 8000 else "")
+
+    def _t_write_file(self, path: str = "", content: str = "") -> str:
+        p = Path(_expand(path))
+        if self._in_archive(p):
+            return "资料库原件目录是只读的，不能往资料库里写文件；请写到 data/outputs 或桌面。"
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            return f"写好了：{p}（{len(content)} 字）"
+        except Exception as e:  # noqa: BLE001
+            return f"写入失败：{e}"
+
+    def _t_delete_path(self, path: str = "") -> str:
+        p = Path(_expand(path))
+        if not p.exists():
+            return f"这个路径本来就不存在：{p}"
+        if self._in_archive(p):
+            return "资料库原件受保护，不能删除。"
+        if self.cfg.get("behavior.confirm_dangerous", True):
+            if not self._confirm("要删掉这个吗？", f"{p}"):
+                return "用户取消了删除。"
+        try:
+            if p.is_dir():
+                p.rmdir()
+            else:
+                p.unlink()
+            return f"删掉了：{p}"
+        except Exception as e:  # noqa: BLE001
+            return f"删不掉：{e}"
+
+    # ------------------------------------------------------------ 桌面：屏幕/输入
+
+    def _t_screenshot(self) -> str:
+        SHOT_DIR.mkdir(parents=True, exist_ok=True)
+        out = SHOT_DIR / f"shot-{datetime.now():%Y%m%d-%H%M%S}.png"
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+            "$vs=[System.Windows.Forms.SystemInformation]::VirtualScreen;"
+            "$bmp=New-Object System.Drawing.Bitmap $vs.Width,$vs.Height;"
+            "$g=[System.Drawing.Graphics]::FromImage($bmp);"
+            "$g.CopyFromScreen($vs.Location,[System.Drawing.Point]::Empty,$vs.Size);"
+            f"$bmp.Save('{out}',[System.Drawing.Imaging.ImageFormat]::Png);"
+            "$bmp.Dispose();$g.Dispose();"
+        )
+        rc, msg = _ps(script, 40)
+        if not out.exists():
+            return f"截图失败：{msg}"
+        try:
+            os.startfile(str(out))
+        except Exception:
+            pass
+        return f"截好了，存在 {out}"
+
+    def _t_type_text(self, text: str = "") -> str:
+        if not text:
+            return "要打什么字？"
+        winapi.type_text(text)
+        return f"帮你打进去了：{text[:60]}"
+
+    def _t_press_hotkey(self, keys: str = "") -> str:
+        winapi.press_hotkey(keys)
+        return f"按了 {keys}"
+
+    def _t_set_volume(self, action: str = "up", level: int | None = None) -> str:
+        winapi.volume(level=level if action == "level" else None, action=action)
+        if action == "mute":
+            return "静音了。"
+        if action == "level" and level is not None:
+            return f"音量大概调到 {level}% 了。"
+        return f"音量{'调大' if action == 'up' else '调小'}了。"
+
+    def _t_run_command(self, command: str = "", timeout: int = 60) -> str:
+        if not command.strip():
+            return "命令是空的。"
+        if DANGEROUS.search(command) and self.cfg.get("behavior.confirm_dangerous", True):
+            if not self._confirm("这条命令有点危险，确定要跑吗？", command):
+                return "用户拒绝执行这条命令。"
+        rc, out = _ps(command, int(timeout))
+        body = out if len(out) <= 3000 else out[:3000] + "\n…（后面省略）"
+        return f"退出码 {rc}\n{body}" if body else f"跑完了，没有输出（退出码 {rc}）。"
+
+    # ------------------------------------------------------------ 杂项
+
+    def _t_get_time(self) -> str:
+        now = datetime.now()
+        return f"现在是 {now:%Y-%m-%d %H:%M:%S}，星期{'一二三四五六日'[now.weekday()]}"
+
+    def _t_clipboard(self, action: str = "get", text: str = "") -> str:
+        if action == "set":
+            ok = winapi.clipboard_set(text)
+            return "复制好了。" if ok else "剪贴板被别的程序占着，没写进去。"
+        content = winapi.clipboard_get()
+        return f"剪贴板内容是：{content[:1500]}" if content else "剪贴板是空的。"
+
+    def _t_remember(self, key: str = "", value: str = "") -> str:
+        mem = self._load_mem()
+        mem[key.strip()] = value
+        MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+        return f"记住了：{key} = {value}"
+
+    def _t_recall(self, key: str = "") -> str:
+        mem = self._load_mem()
+        if key:
+            return f"{key}：{mem.get(key, '（没记过这个）')}"
+        if not mem:
+            return "我还没记你什么事呢。"
+        return "我记得：" + "；".join(f"{k}={v}" for k, v in mem.items())
+
+    def _t_show_desktop(self) -> str:
+        winapi.show_desktop()
+        return "桌面清干净了。"
+
+    def _t_lock_screen(self) -> str:
+        winapi.lock_screen()
+        return "锁屏了。"
+
+    def _load_mem(self) -> dict:
+        try:
+            return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def sync_memory_from_config(self) -> None:
+        """把设置页里的工作单位 / 工作邮箱 / 授权码同步进 memory.json（recall 可查）。"""
+        if self.cfg is None:
+            return
+        mem = self._load_mem()
+        org = (self.cfg.get("work.org", "") or "").strip()
+        email = (self.cfg.get("work.email", "") or "").strip()
+        code = (self.cfg.get("work.email_auth_code", "") or "").strip()
+        for key, val in (("工作单位", org), ("工作邮箱", email), ("工作邮箱授权码", code)):
+            if val:
+                mem[key] = val
+            else:
+                mem.pop(key, None)
+        MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def memory_text(self) -> str:
+        mem = self._load_mem()
+        if not mem:
+            return ""
+        # 授权码/密码这类敏感项不注入提示词，需要时用 recall 工具取
+        safe = [(k, v) for k, v in mem.items()
+                if not any(x in k.lower() for x in ("授权码", "密码", "password", "token", "secret"))]
+        return "；".join(f"{k}={v}" for k, v in safe[:20])

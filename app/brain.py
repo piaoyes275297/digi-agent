@@ -1,0 +1,489 @@
+"""大脑：大模型（OpenAI 兼容接口）负责规划、写作、调用工具；断网/无 key 时走本地指令路由。"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import urllib.error
+import urllib.request
+
+from . import persona
+from .config import DEFAULTS, DEFAULT_AGENT_NAME
+from .tools import SCHEMA, Tools
+
+log = logging.getLogger("brain")
+
+
+class Brain:
+    def __init__(self, config, tools: Tools, kb=None, desk=None, catalog: list[dict] | None = None):
+        self.cfg = config
+        self.tools = tools
+        self.kb = kb
+        self.desk = desk or tools.desk
+        self.catalog = catalog or []
+        self.history: list[dict] = []
+        self.on_tool = None
+        self.last_offline = False
+        self.system_prompt = self._build_prompt()
+
+    # ------------------------------------------------------------ prompt
+
+    def _build_prompt(self) -> str:
+        stats = self.kb.stats() if self.kb is not None else {}
+        brief = ""
+        try:
+            brief = self.desk.work_brief()
+        except Exception:
+            pass
+        return persona.build_system_prompt(self.cfg, memory_text=self.tools.memory_text(),
+                                           kb_stats=stats, brief=brief)
+
+    def set_catalog(self, catalog: list[dict]) -> None:
+        self.catalog = catalog
+        self.tools.catalog = catalog
+
+    def set_memory(self) -> None:
+        self.system_prompt = self._build_prompt()
+
+    # ------------------------------------------------------------ 入口
+
+    def reply(self, text: str) -> str:
+        text = (text or "").strip()
+        if not text:
+            return ""
+        self.history.append({"role": "user", "content": text})
+        if self.cfg.has_llm:
+            try:
+                out = self._llm_reply(text)
+                self.last_offline = False
+            except Exception as e:  # noqa: BLE001
+                log.warning("大模型调用失败，转本地: %s", e)
+                self.last_offline = True
+                out = self._offline_reply(text)
+        else:
+            self.last_offline = True
+            out = self._offline_reply(text)
+        self.history.append({"role": "assistant", "content": out})
+        self._trim()
+        return out
+
+    def _trim(self) -> None:
+        max_hist = int(self.cfg.get("behavior.max_history", 18))
+        if len(self.history) > max_hist:
+            self.history = self.history[-max_hist:]
+            while self.history and self.history[0]["role"] != "user":
+                self.history.pop(0)
+
+    def reset(self) -> None:
+        self.history.clear()
+
+    # ------------------------------------------------------------ LLM
+
+    def _post(self, payload: dict) -> dict:
+        base = (self.cfg.get("llm.base_url", "") or "").rstrip("/")
+        url = base + "/chat/completions"
+        key = self.cfg.get("llm.api_key", "")
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {key}")
+        timeout = int(self.cfg.get("llm.timeout", 90))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:400]
+            raise RuntimeError(f"HTTP {e.code}: {body}") from e
+
+    def _context_for(self, text: str) -> str:
+        """自动 RAG：把资料库里最相关的几段塞进本轮 system，省一轮工具调用。"""
+        if self.kb is None or len(text) < 5:
+            return ""
+        if re.search(r"^(你好|嗨|在吗|谢谢|哈哈|早安|晚安)", text):
+            return ""
+        # 写材料/记台账等动作指令不强行塞资料；查询类才预取
+        query = text
+        for w in ("帮我", "请", "查一下", "查查", "搜一下", "找一下", "资料", "告诉我", "关于"):
+            query = query.replace(w, " ")
+        try:
+            block, hits = self.kb.context_block(query, top_k=4, max_chars=2400)
+        except Exception:
+            return ""
+        if not block:
+            return ""
+        return ("\n\n【本轮资料库预检索结果】以下片段由系统按问题自动检索，可能相关也可能不对口；"
+                "引用前请核对，必要时再用 search_archive / read_document 查证：\n" + block)
+
+    def _llm_reply(self, user_text: str) -> str:
+        ctx = self._context_for(user_text)
+        messages: list[dict] = [{"role": "system", "content": self.system_prompt + ctx}]
+        messages += self.history
+        rounds = max(1, int(self.cfg.get("llm.max_rounds", 28)))
+        max_calls = max(4, int(self.cfg.get("llm.max_tool_calls", 40)))
+        total_calls = 0
+        for rnd in range(rounds):
+            self._shrink_tools(messages)
+            payload = {
+                "model": self.cfg.get("llm.model", "deepseek-chat"),
+                "messages": messages,
+                "tools": self.tools.schema,
+                "tool_choice": "auto",
+                "temperature": float(self.cfg.get("llm.temperature", 0.6)),
+            }
+            data = self._post(payload)
+            try:
+                msg = data["choices"][0]["message"]
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"接口返回看不懂：{str(data)[:300]}") from e
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                content = (msg.get("content") or "").strip()
+                return content or persona.pick(persona.DONE)
+            messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+            left_rounds = rounds - rnd - 1
+            warned = False
+            for c in calls:
+                fn = (c.get("function") or {})
+                name = fn.get("name") or ""
+                raw = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                except Exception:
+                    args = {}
+                total_calls += 1
+                if self.on_tool:
+                    try:
+                        self.on_tool(name, args)
+                    except Exception:
+                        pass
+                if total_calls > max_calls:
+                    result = ("本轮工具调用总次数已达上限，别再调工具了，"
+                              "请直接基于已经拿到的信息回答用户，没做完的说明差在哪。")
+                else:
+                    result = self.tools.dispatch(name, args)
+                # 步数预算快用完时，在工具结果末尾提醒收尾交付，而不是让循环跑到断气
+                left_calls = max_calls - total_calls
+                if not warned and (left_rounds <= 1 or left_calls <= 3):
+                    warned = True
+                    result = (str(result)[:5200] +
+                              f"\n\n【步数提醒】本次任务最多 {rounds} 轮 / {max_calls} 次工具调用，"
+                              f"现在只剩 {left_rounds} 轮、{max(0, left_calls)} 次调用。"
+                              "请立刻停止检索，用手里已有的信息把活干完（该写表格的用 edit_table 写、"
+                              "该导出的导出），然后回答用户；实在查不到的写【待补充】。")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": c.get("id") or name,
+                    "content": str(result)[:6000],
+                })
+        return self._wrap_up(messages)
+
+    @staticmethod
+    def _shrink_tools(messages: list[dict], budget: int = 36000, keep_recent: int = 6) -> None:
+        """上下文护栏：工具结果累计太长时，把较早的长结果压成开头，保住最近几轮、不撑爆上下文。"""
+        tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+
+        def total() -> int:
+            return sum(len(str(m.get("content") or "")) for m in messages[1:])
+
+        if total() <= budget:
+            return
+        for i in tool_idx[:-keep_recent]:
+            if total() <= budget:
+                break
+            c = str(messages[i].get("content") or "")
+            if len(c) > 800:
+                messages[i]["content"] = c[:600] + "\n…（这条较早的工具结果较长，已压缩；需要时重新调用工具即可）"
+
+    def _wrap_up(self, messages: list[dict]) -> str:
+        """轮数用完了：不带工具再问一次，让模型交代已完成/未完成，而不是只说一句丧气话。"""
+        try:
+            self._shrink_tools(messages)
+            payload = {
+                "model": self.cfg.get("llm.model", "deepseek-chat"),
+                "messages": messages + [{
+                    "role": "user",
+                    "content": "（系统提示）步数预算用完了，不要再调用工具。请用两三句话向用户交代："
+                               "已经完成了哪些（写入了哪个文件/哪些单元格）、还差什么、建议下一步怎么做。",
+                }],
+                "temperature": 0.3,
+            }
+            data = self._post(payload)
+            content = ((data["choices"][0]["message"].get("content") or "")).strip()
+            if content:
+                return content
+        except Exception as e:  # noqa: BLE001
+            log.warning("收尾总结失败：%s", e)
+        return "这活儿绕的步骤有点多，我先停在这儿。可以把要求拆小一点再交给我。"
+
+    # ------------------------------------------------------------ 本地指令
+
+    def _offline_reply(self, text: str) -> str:
+        t = text.strip()
+        low = t.lower()
+
+        def done(extra: str = "") -> str:
+            return f"{persona.pick(persona.DONE)}{extra}"
+
+        # 打招呼
+        if re.fullmatch(r"(你好|哈啰|哈喽|嗨|hi|hello|在吗|在不在|在|小信|早上好|上午好|下午好|晚上好|早安|晚安|谢谢|多谢|辛苦了|好的|ok)[呀啊啦!！。.～~，,\s]*", low):
+            if re.search(r"谢谢|多谢|辛苦", t):
+                return "不客气，应该的。还有活儿随时叫我。"
+            return persona.pick(persona.GREETINGS, name=self.cfg.get("agent_name", "") or DEFAULT_AGENT_NAME)
+
+        if re.search(r"(你是谁|你叫什么|介绍一下你|自我介绍|你是干什么的)", t):
+            _name = self.cfg.get("agent_name", "") or DEFAULTS["agent_name"]
+            _org = (self.cfg.get("work.org", "") or "").strip() or DEFAULTS["work"]["org"]
+            return (f"我是{_name}，{_org}的数字员工，住在这台电脑里。"
+                    "资料库里的文件我都能翻，写材料、记台账、排待办、桌面跑腿也归我管。")
+
+        if re.search(r"(你会什么|能做什么|有什么功能|帮我做什么|怎么用|能帮我干嘛)", t):
+            return persona.pick(persona.HELP)
+
+        # 音乐：带播放模式的点歌 / 切换播放模式
+        m_mp = re.search(
+            r"^(?:帮我|给我|请)?(?P<mode>单曲循环|循环播放|循环放|连续播放|连续放|连播|顺序播放|一直放(?:音乐|歌)?|只放一首|播完就停)"
+            r"[\s，,]*?(?:一下|点|一首|首)?[\s，,]*?(?P<q>[^。！!？?]{0,30}?)(?:吧|呗|谢谢|一下)?[。！!～~？?]*$", t)
+        if m_mp:
+            mw, mq = m_mp.group("mode"), (m_mp.group("q") or "").strip().strip("「」\"'“”《》")
+            act = ("one" if mw == "单曲循环" else
+                   "loop" if (mw.startswith("循环") or mw.startswith("一直放")) else
+                   "single" if mw in ("只放一首", "播完就停") else "list")
+            if mq in ("", "这首歌", "这首", "这一首", "当前这首", "现在这首", "当前", "放这首歌"):
+                return self.tools.dispatch("music_control", {"action": act})
+            if mq.endswith("的歌"):
+                mq = mq[:-2].strip()
+            elif mq.endswith("歌曲"):
+                mq = mq[:-2].strip()
+            return self.tools.dispatch("play_music", {"query": mq, "mode": act})
+        # 音乐：播放 / 控制
+        if re.search(r"(暂停|停一下).*(音乐|歌|播放)|^暂停(音乐|播放)?$", t):
+            return self.tools.dispatch("music_control", {"action": "pause"})
+        if re.search(r"(停止|关掉|关了|停掉|别放|不想听).*(音乐|歌|播放)|^(停止音乐|关掉音乐|别放了|停止播放|停掉音乐)$", t):
+            return self.tools.dispatch("music_control", {"action": "stop"})
+        if re.search(r"^(下一首|换一首|切歌|下一曲|换首歌|下首)[吧啊。！!～~]*$", t) or re.search(r"(换|来)一首(别的|其他)?的?歌", t):
+            return self.tools.dispatch("music_control", {"action": "next"})
+        if re.search(r"(继续|恢复).*(播放|放|听|音乐|歌)", t) and not re.search(r"(放一首|放首|放点|来点|来一首)", t):
+            return self.tools.dispatch("music_control", {"action": "resume"})
+        if re.search(r"(在放什么|放的什么歌|现在.*(什么歌|哪首歌)|播放状态|音乐状态)", t):
+            return self.tools.dispatch("music_control", {"action": "status"})
+        m_play = re.search(
+            r"^(?:帮我|给我|请)?(?:播放|放|来点|来一首|来首|听听|听)(?:一首|首|点|一些|段|个)?(?P<q>[^。！!？?]{0,30}?)(?:吧|呗|谢谢|一下)?[。！!～~？?]*$",
+            t)
+        if m_play and (re.search(r"(音乐|歌|曲|钢琴|bgm|BGM|背景)", t)
+                       or re.match(r"^(?:帮我|给我|请)?(?:播放|放一首|放首|来一首|来首)", t)):
+            q = (m_play.group("q") or "").strip().strip("「」\"'“”《》")
+            if q in ("音乐", "歌", "歌曲", "首歌", "点音乐", "背景音乐", "bgm", "BGM", "点歌", "首", "一首", "点", "一些"):
+                q = ""
+            elif q.endswith("的歌"):
+                q = q[:-2].strip()
+            elif q.endswith("歌曲"):
+                q = q[:-2].strip()
+            return self.tools.dispatch("play_music", {"query": q})
+
+        # 工作简报
+        if re.search(r"(工作简报|今日工作|今天.*(安排|要干|该干|做什么|忙什么)|有什么安排|工作台|今天怎么样)", t):
+            return self.desk.work_brief()
+
+        # 待办
+        m = re.search(r"^(?:帮我)?(?:加个?待办|记个?待办|待办事项|新增待办|待办|提醒我|别忘了)[：:\s]+(.+)$", t)
+        if m:
+            return self.tools.dispatch("add_todo", {"text": m.group(1).strip()})
+        if re.search(r"^(我的|查看|看看|看下|列出)?待办(清单|列表|事项)?[？?。]?$|还有(什么|哪些)(事|待办)|有(什么|哪些)待办|待办.*(有哪些|清单|列表)", t):
+            return self.tools.dispatch("list_todos", {"include_done": "全部" in t or "已完成" in t})
+        m = re.search(r"(?:完成|做完了|搞定了|已办|划掉|勾掉)\s*(?:第|#)?\s*(\d+|[^\s，。]{1,12})", t)
+        if m and ("待办" in t or "事" in t or m.group(1).isdigit()):
+            return self.tools.dispatch("complete_todo", {"ident": m.group(1)})
+
+        # 台账
+        if re.search(r"(导出|生成|输出).*(台账|流水账)", t):
+            ym = re.search(r"(20\d{2})\s*年?", t)
+            mm = re.search(r"(\d{1,2})\s*月", t)
+            return self.tools.dispatch("export_ledger", {"year": ym.group(1) if ym else "", "month": mm.group(1) if mm else ""})
+        if re.search(r"(查|看|列出|看看).*(台账|流水账|做了哪些事|做了什么)", t) or re.search(r"^(本月|这个月|今年).*(台账|流水账|做了)", t):
+            ym = re.search(r"(20\d{2})", t)
+            mm = re.search(r"(\d{1,2})\s*月", t)
+            return self.tools.dispatch("list_ledger", {"year": ym.group(1) if ym else "", "month": mm.group(1) if mm else ""})
+        m = re.search(r"(?:记台账|记流水账|记工作台账|记一下|记一笔|帮我记|流水账)[：:\s]*(.+)$", t)
+        if m:
+            body = m.group(1).strip()
+            cat = ""
+            for k, v in (("培训", "培训"), ("听课", "听课指导"), ("精品课", "听课指导"), ("科创", "科创竞赛"),
+                         ("竞赛", "科创竞赛"), ("平台", "平台应用"), ("会议", "会议"), ("材料", "材料"), ("直播", "直播")):
+                if k in body:
+                    cat = v
+                    break
+            return self.tools.dispatch("add_ledger", {"content": body, "category": cat or "日常工作"})
+
+        # 写材料（本地模板起草）
+        m_kind = re.search(r"(通知|方案|工作计划|计划|工作总结|总结|汇报材料|汇报|讲话稿|讲话|发言稿|致辞|新闻稿|推文|通讯稿|材料)", t)
+        if re.search(r"(写|起草|拟|出|来|生成|做)\s*(一份|一个|一篇|个|篇|份)?.*" + (m_kind.group(0) if m_kind else "____"), t) and m_kind:
+            return self._offline_draft(t, m_kind.group(0))
+
+        # 邮箱：查收件箱 / 未读邮件（发送邮件需要收件人+正文，交给大模型或明确指令）
+        if (re.search(r"(查|看|翻|收).{0,4}(邮件|邮箱|收件箱|来信)|^(未读|新)邮件|有没有(新)?邮件", t)
+                and not re.search(r"(发送|发一?封|发给|写给|写邮件|回复|转发|回邮件)", t)):
+            folder = "收件箱"
+            for k, v in (("已发送", "已发送"), ("发件箱", "已发送"), ("垃圾", "垃圾箱"), ("草稿", "草稿箱"), ("删除", "已删除")):
+                if k in t:
+                    folder = v
+                    break
+            unread = bool(re.search(r"(未读|新邮件|有没有.*邮件)", t))
+            kw = ""
+            mkw = re.search(r"(?:主题|关于|来自|有关)[：:\s]*([^\s，。？?]{1,20})", t)
+            if mkw:
+                kw = mkw.group(1)
+            return self.tools.dispatch("list_emails", {"folder": folder, "limit": 10,
+                                                       "unread_only": unread, "keyword": kw})
+
+        # 部门信息
+        if re.search(r"(职责|分工|有谁|哪些人|人员|成员|部长|电话|邮箱)", t) and not re.search(r"(获奖|名单|老师)", t):
+            ans, _ = self.kb.answer(t) if self.kb is not None else ("", [])
+            return ans
+
+        # 桌面：截图
+        if re.search(r"(截图|截屏|屏幕)?(截|抓)个?(图|屏)|screenshot", low):
+            r = self.tools.dispatch("screenshot", {})
+            return f"截好了。{'' if '失败' not in r else r}"
+
+        if re.search(r"(显示桌面|回到桌面|最小化全部|收起窗口)", t):
+            self.tools.dispatch("show_desktop", {})
+            return "桌面清好了。"
+        if re.search(r"(锁屏|锁定屏幕|锁一下)", t):
+            self.tools.dispatch("lock_screen", {})
+            return "锁啦，快去忙。"
+
+        # 音量
+        m = re.search(r"(音量|声音|喇叭).*?(\d{1,3})", t)
+        if m:
+            lv = min(100, max(0, int(m.group(2))))
+            self.tools.dispatch("set_volume", {"action": "level", "level": lv})
+            return f"音量调到 {lv}% 了。"
+        if re.search(r"(静音|mute)", low):
+            self.tools.dispatch("set_volume", {"action": "mute"})
+            return "静音了。"
+        if re.search(r"(音量|声音).*(大|大声|调高|加大)", t):
+            self.tools.dispatch("set_volume", {"action": "up", "steps": 6})
+            return "调大了。"
+        if re.search(r"(音量|声音).*(小|小声|调低|减小)", t):
+            self.tools.dispatch("set_volume", {"action": "down", "steps": 6})
+            return "调小了。"
+
+        if re.search(r"(几点|现在时间|日期|几号|星期几|礼拜几)", t):
+            return self.tools.dispatch("get_time", {})
+        if re.search(r"(剪贴板|复制了什么|我复制)", t):
+            return self.tools.dispatch("clipboard", {"action": "get"})
+        m = re.search(r"(?:记住|记一下|帮我记)[：:\s]*(.+)", t)
+        if m and "台账" not in t:
+            body = m.group(1).strip()
+            return self.tools.dispatch("remember", {"key": body[:12], "value": body})
+
+        if re.search(r"(装了哪些|有什么程序|列出程序|程序列表)", t):
+            return self.tools.dispatch("list_installed_apps", {"keyword": ""})
+
+        # 关闭程序
+        m = re.search(r"(?:帮我)?(?:关掉|关闭|关一下|关了吧|关起来|退出|结束掉|结束)\s*[：:]?\s*(.+?)(?:吧|啦|一下|好吗|谢谢)?[。！!～~]*$", t)
+        if not m:
+            m = re.search(r"(?:把|将)\s*(.+?)\s*(?:关掉|关闭|关一下|关了吧|关起来|退出|结束掉)[。！!～~]*$", t)
+        if m:
+            target = m.group(1).strip().strip("「」\"'“”")
+            if target and not re.fullmatch(r"(掉|闭|了)", target) and "台账" not in target:
+                return self.tools.dispatch("close_app", {"name": target})
+
+        # 打开资料库文件/文件夹
+        m = re.search(r"(?:打开|调出|找出|看看)\s*(.{2,40}?)(?:的)?(?:文件|文件夹|资料|文档)?[。！!～~]*$", t)
+        if m and re.search(r"(资料|文件|文档|文件夹|通知|方案|总结|名单|表格|照片)", t) and self.kb is not None:
+            kw = m.group(1).strip().strip("「」\"'“”")
+            files = self.kb.find_files(kw, limit=5)
+            if files:
+                f = files[0]
+                target = str(self.kb.root / f["rel"])
+                self.tools.dispatch("open_path", {"path": target})
+                return f"翻到了：{f['name']}（{f['year']} · {f['cat']}），已经帮你打开。"
+
+        # 打开程序
+        m = re.search(r"(?:帮我)?(?:打开|开启|启动|叫出|开一下|开个|运行)\s*[：:]?\s*(.+?)(?:吧|啦|一下|好吗|谢谢)?[。！!～~]*$", t)
+        if not m:
+            m = re.search(r"(?:帮我)?(?:打开|开启|启动|叫出|开一下|开个|运行)\s*[：:]?\s*(.+)$", t)
+        if not m:
+            m = re.search(r"(?:把|将)\s*(.+?)\s*(?:打开|开起来|叫出来|启动)[。！!～~]*$", t)
+        if m:
+            target = m.group(1).strip().strip("「」\"'“”")
+            if target and not re.search(r"^(资料|文件|文件夹)", target):
+                from . import appscan
+                ok, msg, entry = appscan.open_app(self.tools.catalog, target)
+                if ok:
+                    name = entry["name"] if entry else target
+                    return persona.pick(["开好了，{n}已启动。", "{n}帮你打开了。", "好啦，{n}开着了。"], n=name)
+                if "都没起来" in msg:
+                    return f"欸，{msg}"
+                suggestion = appscan.search(self.tools.catalog, target, limit=3)
+                if suggestion:
+                    return f"没找到「{target}」，你是要 {'、'.join(e['name'] for e in suggestion)} 吗？"
+                # 可能是网址/文件路径
+                if "." in target and " " not in target:
+                    return self.tools.dispatch("open_url", {"target": target})
+                return persona.pick(persona.NOT_FOUND, q=target)
+
+        # 搜索网页
+        m = re.search(r"(?:帮我)?(?:上网搜|搜索一下|搜一下|搜索|百度|谷歌)\s*(?:一下)?\s*[：:]?\s*(.+)", t, re.I)
+        if m:
+            q = m.group(1).strip()
+            if q:
+                self.tools.dispatch("open_url", {"target": q})
+                return f"帮你搜「{q}」了，网页开在浏览器里。"
+
+        # 查资料
+        m = re.search(r"^(?:帮我)?(?:查一下|查查|查询|查|搜一下|找一下|翻一下|资料)[：:\s]*(.+)$", t)
+        q = m.group(1).strip() if m else None
+        if q and self.kb is not None:
+            ans, hits = self.kb.answer(q)
+            return ans
+        if self.kb is not None and re.search(r"(吗|呢|多少|哪些|什么|怎么样|如何|是不是|有没有|是谁|何时|什么时候|情况|进展|数据|获奖|名单|总结|计划)\s*[？?。]?$", t) and len(t) >= 5:
+            ans, hits = self.kb.answer(t)
+            if not ans.startswith("资料库里没找到"):
+                return ans
+
+        # 存在 kb 时对任何较长陈述都尝试检索
+        if self.kb is not None and len(t) >= 6:
+            ans, hits = self.kb.answer(t)
+            if hits:
+                return ans
+
+        if not self.cfg.has_llm:
+            return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图。"
+                    "复杂一点的对话，到设置里把 API Key 填上就好；或者换个说法，比如「查一下2026年精品课获奖情况」。")
+        return persona.pick(persona.CANNOT)
+
+    # ------------------------------------------------------------ 本地起草
+
+    _KIND_NORM = {
+        "通知": "通知", "方案": "方案", "工作计划": "工作计划", "计划": "工作计划",
+        "工作总结": "工作总结", "总结": "工作总结", "汇报材料": "汇报材料", "汇报": "汇报材料",
+        "讲话稿": "讲话稿", "讲话": "讲话稿", "发言稿": "讲话稿", "致辞": "讲话稿",
+        "新闻稿": "新闻稿", "推文": "新闻稿", "通讯稿": "新闻稿", "材料": "材料",
+    }
+
+    def _offline_draft(self, text: str, kind_word: str) -> str:
+        kind = self._KIND_NORM.get(kind_word, kind_word)
+        topic = ""
+        m = re.search(r"(?:关于|围绕|就)\s*(.+?)\s*的?\s*" + re.escape(kind_word), text)
+        if m:
+            topic = m.group(1).strip()
+        if not topic:
+            m = re.search(r"(?:写|起草|拟|出|来|生成|做)\s*(?:一份|一个|一篇|个|篇|份)?\s*(?:关于|围绕)?\s*(.+?)\s*(?:的)?\s*" + re.escape(kind_word), text)
+            if m:
+                topic = m.group(1).strip()
+        topic = re.sub(r"^(?:一份|一个|一篇|份|篇|个)?(?:关于|围绕)?", "", topic or "").strip("的 　")
+        if not topic and self.desk is not None:
+            led = self.desk.ledger()
+            if led:
+                topic = led[-1]["content"][:24]
+        if not topic:
+            topic = "单位重点工作"
+        if self.desk is None:
+            return "工作台还没准备好，稍后再试。"
+        title, path, body = self.desk.draft(kind, topic, "")
+        self.tools.outputs.append({"kind": "docx", "title": title, "path": path, "sub": f"{kind} · Word 初稿"})
+        self.desk.outputs.clear()
+        preview = body.replace("\n", " ")[:90]
+        return f"{persona.pick(persona.DONE)}《{title}》已按公文版式排好 Word，存在产出目录。正文开头：{preview}……"
