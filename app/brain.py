@@ -7,7 +7,7 @@ import re
 import urllib.error
 import urllib.request
 
-from . import persona
+from . import persona, skills
 from .config import DEFAULTS, DEFAULT_AGENT_NAME
 from .tools import SCHEMA, Tools
 
@@ -25,6 +25,10 @@ class Brain:
         self.on_tool = None
         self.last_offline = False
         self.system_prompt = self._build_prompt()
+        try:
+            self._skills_block = skills.prompt_block()
+        except Exception:  # noqa: BLE001
+            self._skills_block = ""
 
     # ------------------------------------------------------------ prompt
 
@@ -36,7 +40,8 @@ class Brain:
         except Exception:
             pass
         return persona.build_system_prompt(self.cfg, memory_text=self.tools.memory_text(),
-                                           kb_stats=stats, brief=brief)
+                                           kb_stats=stats, brief=brief,
+                                           skills_text=skills.prompt_block())
 
     def set_catalog(self, catalog: list[dict]) -> None:
         self.catalog = catalog
@@ -44,6 +49,10 @@ class Brain:
 
     def set_memory(self) -> None:
         self.system_prompt = self._build_prompt()
+        try:
+            self._skills_block = skills.prompt_block()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ 入口
 
@@ -51,6 +60,14 @@ class Brain:
         text = (text or "").strip()
         if not text:
             return ""
+        # 技能装/卸或启停后（清单变了）立刻重建系统提示词，不用重开程序
+        try:
+            block = skills.prompt_block()
+            if block != self._skills_block:
+                self._skills_block = block
+                self.system_prompt = self._build_prompt()
+        except Exception:  # noqa: BLE001
+            pass
         self.history.append({"role": "user", "content": text})
         if self.cfg.has_llm:
             try:
@@ -238,6 +255,27 @@ class Brain:
 
         if re.search(r"(你会什么|能做什么|有什么功能|帮我做什么|怎么用|能帮我干嘛)", t):
             return persona.pick(persona.HELP)
+
+        # 技能（Skills）：安装 / 卸载 / 启用停用 / 列表 / 读步骤
+        m = re.search(r"^(?:帮我|请|给我)?(?:安装|装|添加|导入|更新)(?:一个|个|一下)?(?:技能包|技能|skill)[：:\s]+(.+)$", t, re.I)
+        if m:
+            return self.tools.dispatch("install_skill", {"source": m.group(1).strip().strip("「」\"'“”《》")})
+        if re.fullmatch(r"(?:帮我|请)?(?:安装|装|添加|导入)(?:一个|个|一下)?(?:技能包|技能|skill)[？?。!！]*", t, re.I):
+            return ("装哪个？把技能包 zip 或技能文件夹的完整路径发我，比如：安装技能 D:\\技能包\\会议纪要.zip；"
+                    "也可以去「设置 → 技能」里点按钮安装。")
+        m = re.search(r"^(?:帮我|请)?(?:卸载|删除|删掉|移除)(?:技能|skill)[：:\s]+(.+)$", t, re.I)
+        if m:
+            return self.tools.dispatch("uninstall_skill", {"name": m.group(1).strip().strip("「」\"'“”《》")})
+        m = re.search(r"^(?:帮我|请)?(启用|开启|停用|禁用|关闭)(?:技能|skill)[：:\s]+(.+)$", t, re.I)
+        if m:
+            on = m.group(1) in ("启用", "开启")
+            return self.tools.dispatch("set_skill_enabled", {"name": m.group(2).strip().strip("「」\"'“”《》"), "enabled": on})
+        m = re.search(r"^(?:读|查看|打开|看看)(?:一下)?(?:技能|skill)[：:\s]+(.+)$", t, re.I)
+        if m and not re.search(r"(清单|列表|有哪些|哪些)$", m.group(1).strip()):
+            return self.tools.dispatch("read_skill", {"name": m.group(1).strip().strip("「」\"'“”《》")})
+        if (re.search(r"技能|skills?", low)
+                and re.search(r"(有哪些|有什么|哪些|列出|列表|清单|查看|看看|装了|已安装|我的)", t)):
+            return self.tools.dispatch("list_skills", {})
 
         # 音乐：带播放模式的点歌 / 切换播放模式
         m_mp = re.search(

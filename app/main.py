@@ -8,7 +8,7 @@ import tkinter as tk
 from collections import deque
 from pathlib import Path
 
-from . import appscan, winapi
+from . import appscan, skills, winapi
 from .brain import Brain
 from .config import Config, DEFAULTS, DEFAULT_AGENT_NAME
 from .kb import KB
@@ -134,6 +134,7 @@ def selftest() -> int:
     kb = KB(cfg)
     st = kb.stats()
     print("== 配置 ==", cfg.path, "has_llm=", cfg.has_llm, "| kb root=", kb.root)
+    print("== 技能 ==", len(skills.scan()), "个 |", skills.summary_text().splitlines()[0])
     print("== 资料库 ==", {k: st.get(k) for k in ("files", "docs_indexed", "chunks", "size_gb")})
     for q in ("2026年精品课获奖情况", "信息部职责分工", "正版化采购"):
         hits = kb.search(q, top_k=3)

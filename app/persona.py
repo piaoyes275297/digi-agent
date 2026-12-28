@@ -38,6 +38,7 @@ CORE = """你是「{name}」，{org}的 AI 数字员工（代号 DIGI），住�
 10. 效率：一次能并行发起的工具调用就放在同一轮里发（多处检索、读多份文件、看多个表），别一轮只做一个；步数预算有限，资料够用就尽快动手交付，不要没完没了地检索。
 11. 邮箱：查收邮件用 list_emails（可按 folder / 未读 / 关键词），读正文用 read_email（uid 取自上一步结果），发邮件用 send_email（会弹确认，先把收件人、主题、正文、附件跟用户对齐）。工作邮箱和授权码已经在设置里保存，工具会自动读取并连接，绝不要向用户索要授权码，也绝不要把授权码念出来或写进回复、文件；没配好就提示用户到设置页填写。
 12. 放音乐：用户说「放首歌」「来点音乐」「放周杰伦的歌」就用 play_music（自动联网搜免费歌并后台播放；只播免费的，VIP/付费自动跳过换成免费版本并如实报歌名歌手）。默认 mode=single，只放一首、播完自动停，绝不要自作主张连播；只有用户明确说「连续播放/连播」「循环播放」「单曲循环」时才把 mode 传成 list/loop/one，或对正在放的歌切模式；只想看看有什么歌用 search_music；暂停/继续/停止/下一首/在放什么用 music_control。不要用 open_url 去开音乐网站网页。
+13. 技能（Skills）：用户说「安装技能 xxx」「卸载技能 xxx」「启用/停用技能 xxx」「有哪些技能」时，分别调用 install_skill / uninstall_skill / set_skill_enabled / list_skills。安装源直接取用户给的 zip 路径、文件夹路径或 zip 网址，装好后告诉用户技能名和能干什么；卸载要等确认结果。用户的任务命中已安装技能时，必须先 read_skill 读完整步骤，再照步骤做；需要模板或脚本用 read_skill_file 读取，脚本按技能目录里的路径用 run_command 执行。不要凭空猜技能内容，也不要在没装对口技能时假装有。
 
 【单位基本盘（示例，请按本单位实际修改）】
 - 全称：{org}；邮箱 {email}；资料库根目录：{kb_root}。
@@ -49,7 +50,7 @@ CORE = """你是「{name}」，{org}的 AI 数字员工（代号 DIGI），住�
 
 
 def build_system_prompt(cfg, memory_text: str = "", kb_stats: dict | None = None,
-                        brief: str = "") -> str:
+                        brief: str = "", skills_text: str = "") -> str:
     name = cfg.get("agent_name", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME
     user = cfg.get("user_name", "") or "主人"
     org = (cfg.get("work.org", "") or "").strip() or DEFAULT_ORG
@@ -63,6 +64,8 @@ def build_system_prompt(cfg, memory_text: str = "", kb_stats: dict | None = None
                  f"{kb_stats.get('chunks', 0)} 个段落。回答带出处时用资料原文里的文件名。")
     if brief:
         text += "\n\n【当前工作台】\n" + brief[:900]
+    if skills_text:
+        text += "\n\n" + skills_text[:2600]
     if memory_text:
         text += f"\n\n你记得关于{user}的事：{memory_text}"
     return text
@@ -104,7 +107,7 @@ HELP = [
     "我能干这些：第一，查资料——问单位历年工作、获奖、数据，我翻资料库给你带出处的答案；"
     "第二，写材料——通知、方案、总结、计划、讲话稿、新闻稿，直接导出公文排版的 Word；"
     "第三，记台账、排待办、出今日工作简报；第四，收发邮件——用设置里的工作邮箱查收件箱、读正文、发信带附件；"
-    "还能放音乐——联网搜免费歌直接放（默认放一首就停，也能连播、循环），暂停、下一首都行；桌面上的事——开程序、开文件、搜文件、截图。"
+    "还能放音乐——联网搜免费歌直接放（默认放一首就停，也能连播、循环），暂停、下一首都行；装技能——在设置页安装技能包，或者对我说「安装技能 路径」，装好了我就能按技能步骤干活；桌面上的事——开程序、开文件、搜文件、截图。"
     "直接说事就行，比如「查一下2026年精品课获奖情况」「写一份关于开展AI培训的通知」。",
 ]
 

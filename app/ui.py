@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-from . import winapi
+from . import skills as skills_mod, winapi
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 from .orb import BrainOrb
 from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
@@ -1093,6 +1093,12 @@ class AgentApp:
             "list_todos": lambda a: "查看待办清单",
             "complete_todo": lambda a: f"完成待办 · {a.get('ident', '')}",
             "work_brief": lambda a: "生成今日工作简报",
+            "list_skills": lambda a: "查看技能清单",
+            "read_skill": lambda a: f"读取技能 · {str(a.get('name', ''))[:18]}",
+            "read_skill_file": lambda a: f"读取技能文件 · {str(a.get('path', ''))[-22:]}",
+            "install_skill": lambda a: f"安装技能 · {str(a.get('source', ''))[-24:]}",
+            "uninstall_skill": lambda a: f"卸载技能 · {str(a.get('name', ''))[:18]}",
+            "set_skill_enabled": lambda a: f"{'启用' if a.get('enabled', True) else '停用'}技能 · {str(a.get('name', ''))[:16]}",
             "summarize_table": lambda a: "分析表格",
             "edit_table": lambda a: f"填写表格 · {len(a.get('cells') or {})} 个单元格",
             "list_emails": lambda a: f"查看邮件 · {str(a.get('folder', '收件箱'))[:10]}",
@@ -1373,6 +1379,100 @@ class AgentApp:
         tk.Checkbutton(body, text="每次启动都完整觉醒", variable=awake_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
                        activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(0, 6))
 
+        section("技能（Skills）")
+        tk.Label(body, text="装一个技能包，我就多会一门手艺：遇到对口任务先读它的步骤再照做。"
+                            "支持 .zip 或含 SKILL.md 的文件夹，安装后点保存生效。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18)
+        skills_box = tk.Frame(body, bg=BG)
+        skills_box.pack(fill="x", padx=18, pady=(4, 2))
+        skill_vars: dict[str, tk.BooleanVar] = {}
+
+        def _skills_changed() -> None:
+            try:
+                self.brain.set_memory()
+            except Exception:
+                pass
+            body.after_idle(_body_fit)
+
+        def _do_install(src: str) -> None:
+            try:
+                info = skills_mod.install(src)
+            except skills_mod.SkillError as e:
+                messagebox.showwarning("安装失败", str(e), parent=win)
+                return
+            except Exception as e:  # noqa: BLE001
+                messagebox.showwarning("安装失败", f"安装时出错了：{e}", parent=win)
+                return
+            render_skills()
+            _skills_changed()
+            verb = "已更新" if info.get("replaced") else "已安装"
+            messagebox.showinfo("技能已装好", f"{verb}技能「{info['name']}」。\n{info['description'][:120]}", parent=win)
+
+        def install_skill_zip() -> None:
+            p = filedialog.askopenfilename(parent=win, title="选择技能包（.zip）",
+                                           filetypes=[("技能包", "*.zip"), ("所有文件", "*.*")])
+            if p:
+                _do_install(p)
+
+        def install_skill_dir() -> None:
+            p = filedialog.askdirectory(parent=win, title="选择技能文件夹（里面要有 SKILL.md）")
+            if p:
+                _do_install(p)
+
+        def open_skill_dir() -> None:
+            try:
+                skills_mod.ensure_dir()
+                os.startfile(str(skills_mod.SKILLS_DIR))
+            except Exception as e:  # noqa: BLE001
+                messagebox.showwarning("打不开目录", str(e), parent=win)
+
+        def remove_skill(sid: str, sname: str) -> None:
+            if not messagebox.askyesno("卸载技能", f"确定删除技能「{sname}」吗？\n"
+                                                   "只删除已安装的副本，原始技能包不受影响。", parent=win):
+                return
+            try:
+                skills_mod.uninstall(sid)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showwarning("卸载失败", str(e), parent=win)
+                return
+            render_skills()
+            _skills_changed()
+
+        def render_skills() -> None:
+            for w in skills_box.winfo_children():
+                w.destroy()
+            skill_vars.clear()
+            items = skills_mod.scan()
+            if not items:
+                tk.Label(skills_box, text="（还没有安装技能）", bg=BG, fg=DIM,
+                         font=self.font_small).pack(anchor="w")
+                return
+            for s in items:
+                row = tk.Frame(skills_box, bg=BG)
+                row.pack(fill="x", pady=1)
+                var = tk.BooleanVar(value=bool(s["enabled"]))
+                skill_vars[s["id"]] = var
+                tk.Checkbutton(row, variable=var, bg=BG, activebackground=BG, selectcolor=PANEL2,
+                               highlightthickness=0, bd=0, cursor="hand2").pack(side="left")
+                tk.Label(row, text=s["name"], bg=BG, fg=TEXT, font=self.font_small).pack(side="left")
+                desc = " ".join((s["description"] or "").split())
+                if desc:
+                    tk.Label(row, text=f" · {desc[:16]}{'…' if len(desc) > 16 else ''}", bg=BG, fg=MUTED,
+                             font=self.font_small).pack(side="left")
+                tk.Button(row, text="删除", command=lambda sid=s["id"], nm=s["name"]: remove_skill(sid, nm),
+                          bg=BG, fg=WARN, relief="flat", activebackground=PANEL2, activeforeground=WARN,
+                          font=self.font_small, cursor="hand2", bd=0, highlightthickness=0,
+                          padx=4).pack(side="right")
+
+        skills_btn_row = tk.Frame(body, bg=BG)
+        skills_btn_row.pack(anchor="w", padx=18, pady=(2, 6))
+        for txt, cmd in (("安装技能包…", install_skill_zip), ("从文件夹安装…", install_skill_dir),
+                         ("打开技能目录", open_skill_dir)):
+            tk.Button(skills_btn_row, text=txt, command=cmd, bg="#0f3346", fg=CYAN, relief="flat",
+                      font=self.font_small, cursor="hand2", padx=6).pack(side="left", padx=(0, 5))
+        render_skills()
+
         def save():
             org_v = org_e.get().strip() or DEFAULT_ORG
             email_v = email_e.get().strip()
@@ -1410,6 +1510,11 @@ class AgentApp:
                 pass
             self.root.attributes("-topmost", bool(top_var.get()))
             self.cfg.save()
+            for sid, var in skill_vars.items():
+                try:
+                    skills_mod.set_enabled(sid, bool(var.get()))
+                except Exception:
+                    pass
             self.agent_name = self.cfg.get("agent_name", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME
             # 工作信息同步：memory.json（recall 可查）+ 工作台起草用的单位/邮箱
             try:

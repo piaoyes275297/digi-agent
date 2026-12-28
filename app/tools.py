@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from . import appscan, docgen, winapi
+from . import appscan, docgen, skills, winapi
 from .config import DEFAULT_KB_ROOT, DEFAULT_ORG
 from .logs import data_dir
 from .worktools import WorkDesk
@@ -129,6 +129,21 @@ SCHEMA: list[dict] = [
     _fn("complete_todo", "把某条待办标记为完成（传编号或关键词）。",
         {"ident": {"type": "string", "description": "待办编号（如 3）或关键词"}}, ["ident"]),
     _fn("work_brief", "生成今日工作简报：待办、台账、年度重点工作参考、资料库状态。", {}),
+    # ---------------- 技能（Skills） ----------------
+    _fn("list_skills", "查看已安装的技能（Skills）清单：名称、说明、启用状态。用户问「有哪些技能 / 装了哪些技能」时用。", {}),
+    _fn("read_skill", "读取某个技能的完整操作步骤（SKILL.md 正文）和配套文件清单。用户的任务命中某个已安装技能时，必须先调用它，再严格按步骤执行。",
+        {"name": {"type": "string", "description": "技能 id 或技能名称（先用 list_skills 查看）"}}, ["name"]),
+    _fn("read_skill_file", "读取某个技能目录里的配套文件（模板、参考文档、脚本等文本文件）。path 填 read_skill 返回的相对路径。",
+        {"name": {"type": "string", "description": "技能 id 或名称"},
+         "path": {"type": "string", "description": "技能目录内的相对路径，如 references/模板.md"}}, ["name", "path"]),
+    _fn("install_skill", "安装一个技能包（Skills）：source 可以是本地 .zip、包含 SKILL.md 的文件夹路径，或 zip 的下载直链（http/https）。"
+                         "zip 里必须有 SKILL.md（开头可用 --- 写 name / description）。同名技能会被更新。用户说「安装技能 xxx」时用。",
+        {"source": {"type": "string", "description": "技能包 .zip 路径、技能文件夹路径，或 zip 直链"}}, ["source"]),
+    _fn("uninstall_skill", "卸载已安装的技能（删除 data/skills 下的技能副本，会先弹确认）。",
+        {"name": {"type": "string", "description": "技能 id 或名称"}}, ["name"]),
+    _fn("set_skill_enabled", "启用或停用已安装的技能。停用后不再出现在提示词里，但文件保留，随时可再启用。",
+        {"name": {"type": "string", "description": "技能 id 或名称"},
+         "enabled": {"type": "boolean", "description": "true 启用，false 停用"}}, ["name", "enabled"]),
     _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
         {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
     _fn("edit_table", "填写/修改 Excel 表格的单元格并保存回原文件（自动先备份）。改之前先用 summarize_table 看清行列位置；"
@@ -428,6 +443,59 @@ class Tools:
             return music.music_control(action or "status")
         except music.MusicError as e:
             return str(e)
+
+    # ------------------------------------------------------------ 技能（Skills）
+
+    def _t_list_skills(self) -> str:
+        return skills.summary_text()
+
+    def _t_read_skill(self, name: str = "") -> str:
+        try:
+            return skills.read_skill(name)
+        except skills.SkillError as e:
+            return str(e)
+
+    def _t_read_skill_file(self, name: str = "", path: str = "") -> str:
+        try:
+            return skills.read_skill_file(name, path)
+        except skills.SkillError as e:
+            return str(e)
+
+    def _t_install_skill(self, source: str = "") -> str:
+        src = (source or "").strip().strip("「」\"'“”")
+        if not src:
+            return "要装哪个技能？把技能包 zip 路径、技能文件夹路径或 zip 下载网址发我。"
+        if re.match(r"^https?://", src, re.I):
+            if not self._confirm("安装技能", f"要从网上下载并安装技能包：\n{src}\n\n"
+                               "技能包只会解压到本机 data/skills，不会自动运行；确认安装吗？"):
+                return "用户取消了安装。"
+        try:
+            info = skills.install(src)
+        except skills.SkillError as e:
+            return f"安装失败：{e}"
+        verb = "更新" if info.get("replaced") else "安装"
+        return (f"已{verb}技能「{info['name']}」（id: {info['id']}，共 {info['files']} 个文件）。\n"
+                f"说明：{info['description'][:160]}\n"
+                f"接下来可以用 read_skill('{info['id']}') 查看步骤，然后照它干活。")
+
+    def _t_uninstall_skill(self, name: str = "") -> str:
+        s = skills.find(name)
+        if s is None:
+            return f"没找到技能「{(name or '').strip()}」。"
+        if not self._confirm("卸载技能", f"确定删除已安装的技能「{s['name']}」吗？\n{s['path']}"):
+            return "用户取消了卸载。"
+        try:
+            skills.uninstall(s["id"])
+        except skills.SkillError as e:
+            return f"卸载失败：{e}"
+        return f"已卸载技能「{s['name']}」。原始技能包文件没有被删除。"
+
+    def _t_set_skill_enabled(self, name: str = "", enabled: bool = True) -> str:
+        try:
+            s = skills.set_enabled(name, bool(enabled))
+        except skills.SkillError as e:
+            return str(e)
+        return f"技能「{s['name']}」已{'启用' if s['enabled'] else '停用'}。"
 
     # ------------------------------------------------------------ 表格读写
 
