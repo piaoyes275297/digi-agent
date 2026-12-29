@@ -3,7 +3,9 @@
 工作方式：
 1. 后台线程每隔约 2 秒用 UIA 读一次电脑端微信「文件传输助手」里当前可见的消息；
 2. 发现新消息里含唤醒词（默认 = 名字重复两遍，如「小信小信」），把唤醒词后面的内容当指令交给主程序执行；
-3. 执行结果（超长自动分段）通过 UIA 写回文件传输助手的输入框并发送。
+3. 执行结果（超长自动分段）通过 UIA 写回文件传输助手的输入框并发送；本轮生成的
+   Word / Excel / PPT / PDF / 压缩包等结果文件，也会走「发送文件」自动发回文件传输助手
+   （模型在微信里被要求「把某文件发给我」时用 wechat_send_file 工具发文件）。
 
 只做界面层的读与发送：不读微信数据库、不注入代码、不修改微信文件。
 为打开微信 4.x 的控件树，会向运行中的 Weixin.dll 热写 1 个无障碍门控字节
@@ -32,6 +34,9 @@ log = logging.getLogger("wechat")
 
 TARGET = "文件传输助手"
 WX_EXES = ("weixin.exe", "wechat.exe")
+# 会当作「结果文件」发回微信的扩展名：Word / Excel / PPT / PDF / 压缩包 / CSV
+WX_SEND_EXT = {".docx", ".doc", ".wps", ".xlsx", ".xls", ".et", ".pptx", ".ppt", ".dps",
+               ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".csv"}
 
 C_TEXT = 50020
 C_EDIT = 50004
@@ -745,12 +750,22 @@ def _norm_text(text: str) -> str:
 
 # ================================================================ 解析对话视图
 
-def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
+def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int], win_title: str = "") -> View:
     L, T, R, B = rect
     W = max(1, R - L)
     H = max(1, B - T)
     prov_left = int(L + W * 0.32)
     top_bar = T + max(30, int(H * 0.045))
+    # 「文件传输助手」可以被拖出来变成独立聊天窗口：顶层窗口标题就是它，里面没有会话列表，
+    # 输入框的 Name 是占位符「输入」而不是会话名；此时窗口本身就是目标会话。
+    detached = (win_title or "").strip() == TARGET
+    # 微信 4.x 的消息容器：chat_message_list（Qt RecyclerListView）。有它时按容器范围圈消息，
+    # 主窗口 / 独立聊天窗口两种布局都适用。
+    list_node = None
+    for n in nodes:
+        if n.aid == "chat_message_list" and n.w >= 40 and n.h >= 30:
+            if list_node is None or n.area > list_node.area:
+                list_node = n
     # 会话列表在窗口左侧、搜索框下面；聊天标题在同一高度偏右，用左侧 32% + 顶部留白区分
     sessions = [n for n in nodes
                 if TARGET in n.name and n.w >= 12 and n.h >= 8
@@ -779,7 +794,11 @@ def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
         chat_left = int(max(L + W * 0.24, min(prov_chat_left, input_node.left - 12)))
     else:
         chat_left = prov_chat_left
-    if has_field and inp_name:
+    if list_node is not None:
+        chat_left = min(chat_left, int(list_node.left - 4))
+    if detached:
+        opened = (has_field or list_node is not None or bool(titles))
+    elif has_field and inp_name:
         # chat_input_field 的 Name 是当前会话名：不是「文件传输助手」就说明停在别的会话里
         opened = (inp_name == TARGET)
     else:
@@ -795,7 +814,10 @@ def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
     input_top = int(input_node.top - 8) if input_node is not None else int(T + H * 0.70)
     input_top = max(input_top, header_bottom + int(H * 0.25))
     # 给 _op_scan 的 detail 用：输入框 Name 可以直接看出当前停在哪个会话
-    chat_title = inp_name if has_field and inp_name else (TARGET if titles else "")
+    if detached:
+        chat_title = TARGET
+    else:
+        chat_title = inp_name if has_field and inp_name else (TARGET if titles else "")
 
     # 消息内容：聊天区里、标题之下、输入框之上的消息气泡。
     # 微信 4.x 物化后的控件树里，文字消息是 ListItem（cls=mmui::ChatTextItemView），
@@ -809,7 +831,12 @@ def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
     msgs: list[Msg] = []
     seen: set[tuple[int, int, str]] = set()
     for n in cands:
-        if n.left < chat_left - 16 or n.top < header_bottom - 4 or n.bottom > input_top + 6:
+        if list_node is not None:
+            # 有消息容器（RecyclerListView）时按容器范围圈：气泡的中心点落在容器里才算消息
+            if not (list_node.left - 12 <= n.cx <= list_node.right + 12
+                    and list_node.top - 24 <= n.cy <= list_node.bottom + 8):
+                continue
+        elif n.left < chat_left - 16 or n.top < header_bottom - 4 or n.bottom > input_top + 6:
             continue
         if n.w < 4 or n.h < 6:
             continue
@@ -992,19 +1019,20 @@ def match_wake(text: str, wakes: list[str]) -> tuple[str, str] | None:
 
 # ================================================================ 切会话
 
-def _ensure_open(u: _U, hwnd: int, rect: tuple[int, int, int, int], nodes: list[Node]) -> bool:
+def _ensure_open(u: _U, hwnd: int, rect: tuple[int, int, int, int], nodes: list[Node],
+                 win_title: str = "") -> bool:
     """把微信切到「文件传输助手」会话：先 UIA 模式（不抢焦点）→ 后台点击 → 真点击。"""
-    view = _parse_chat(nodes, rect)
+    view = _parse_chat(nodes, rect, win_title)
     if view.opened:
         return True
     if not view.sessions:
-        if _search_open(u, hwnd, rect):
+        if _search_open(u, hwnd, rect, win_title):
             return True
 
     def opened_now() -> bool:
         try:
             ns = _collect_all(u, hwnd)
-            return _parse_chat(ns, rect).opened
+            return _parse_chat(ns, rect, win_title).opened
         except Exception:
             return False
 
@@ -1047,7 +1075,7 @@ def _ensure_open(u: _U, hwnd: int, rect: tuple[int, int, int, int], nodes: list[
     return False
 
 
-def _search_open(u: _U, hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+def _search_open(u: _U, hwnd: int, rect: tuple[int, int, int, int], win_title: str = "") -> bool:
     """会话列表里没有「文件传输助手」时，用左上角搜索框找出来并点开（会短暂前置微信）。"""
     L, T, R, B = rect
     W, H = max(1, R - L), max(1, B - T)
@@ -1092,7 +1120,7 @@ def _search_open(u: _U, hwnd: int, rect: tuple[int, int, int, int]) -> bool:
                 ns2 = _collect_all(u, hwnd)
             except Exception:
                 continue
-            if _parse_chat(ns2, rect).opened:
+            if _parse_chat(ns2, rect, win_title).opened:
                 return True
         return False
     except Exception as e:  # noqa: BLE001
@@ -1142,10 +1170,10 @@ def split_chunks(text: str, limit: int = 1200, max_total: int = 4000) -> list[st
     return chunks
 
 
-def _verify_sent(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str) -> bool:
+def _verify_sent(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str, win_title: str = "") -> bool:
     try:
         ns = _collect_all(u, hwnd)
-        view = _parse_chat(ns, rect)
+        view = _parse_chat(ns, rect, win_title)
         key = _norm_text(chunk)[:24]
         if not key:
             return False
@@ -1194,20 +1222,21 @@ def _clipboard_send(u: _U, hwnd: int, rect: tuple[int, int, int, int], view: Vie
             pass
 
 
-def _send_chunk(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str) -> tuple[bool, str]:
+def _send_chunk(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str,
+                win_title: str = "") -> tuple[bool, str]:
     try:
         nodes = _collect_all(u, hwnd)
     except Exception as e:  # noqa: BLE001
         return False, f"读不到微信窗口：{e}"
-    view = _parse_chat(nodes, rect)
+    view = _parse_chat(nodes, rect, win_title)
     if not view.opened:
-        if not _ensure_open(u, hwnd, rect, nodes):
+        if not _ensure_open(u, hwnd, rect, nodes, win_title):
             return False, "没能切到「文件传输助手」会话"
         try:
             nodes = _collect_all(u, hwnd)
         except Exception as e:  # noqa: BLE001
             return False, f"读不到微信窗口：{e}"
-        view = _parse_chat(nodes, rect)
+        view = _parse_chat(nodes, rect, win_title)
 
     # 路线一：UIA 写输入框 + 后台点「发送」按钮（不抢焦点、不动剪贴板）
     # 注意：Qt 按钮的 UIA Invoke 点了没反应（实测 4.2.1.57），所以用 PostMessage 后台点击发送按钮；
@@ -1220,13 +1249,13 @@ def _send_chunk(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str) -
                 time.sleep(0.22)
                 _post_click(hwnd, view.send.cx, view.send.cy)
                 time.sleep(0.75)
-                if _verify_sent(u, hwnd, rect, chunk):
+                if _verify_sent(u, hwnd, rect, chunk, win_title):
                     return True, "uia"
                 ip = _cast_pattern(view.send.el, u.U.UIA_InvokePatternId, u.U.IUIAutomationInvokePattern)
                 if ip is not None:
                     ip.Invoke()
                     time.sleep(0.6)
-                    if _verify_sent(u, hwnd, rect, chunk):
+                    if _verify_sent(u, hwnd, rect, chunk, win_title):
                         return True, "uia"
                 # 还没发出去：把框里残留的这段字清掉，免得后续兜底路线重复发送
                 try:
@@ -1241,13 +1270,13 @@ def _send_chunk(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str) -
     try:
         if _clipboard_send(u, hwnd, rect, view, chunk):
             time.sleep(0.45)
-            if _verify_sent(u, hwnd, rect, chunk):
+            if _verify_sent(u, hwnd, rect, chunk, win_title):
                 return True, "clipboard"
     except Exception as e:  # noqa: BLE001
         log.debug("剪贴板发送失败: %s", e)
 
     time.sleep(0.3)
-    if _verify_sent(u, hwnd, rect, chunk):
+    if _verify_sent(u, hwnd, rect, chunk, win_title):
         return True, "verify-late"
     return False, "发送后没在聊天记录里看到这条消息"
 
@@ -1268,33 +1297,29 @@ def _restore_windows(saved: list[tuple[int, str]] | None) -> None:
             pass
 
 
-def _op_send(u: _U, cfg, text: str) -> dict:
-    text = (text or "").strip()
-    if not text:
-        return {"ok": False, "detail": "消息内容为空"}
-    chunks = split_chunks(text, _cfg_num(cfg, "wechat.chunk", 1200), _cfg_num(cfg, "wechat.max_reply", 4000))
-    if not chunks:
-        return {"ok": False, "detail": "消息内容为空"}
+def _locate_chat(u: _U, cfg=None) -> tuple[dict | None, str, list[tuple[int, str]]]:
+    """找「文件传输助手」所在的微信窗口：优先独立聊天窗口（顶层标题就是它），其次主窗口里的会话。
+    返回 (target, 失败原因, 需要还原的窗口列表)；target = {"hwnd", "rect", "title"}。"""
     wins = _all_wechat_windows()
     if not wins:
-        return {"ok": False, "detail": "没检测到电脑端微信"}
-    target = None
-    nodes: list[Node] = []
-    restored: list[tuple[int, str]] | None = None
+        return None, "没检测到电脑端微信", []
+    # 稳定排序：独立聊天窗口（标题=文件传输助手）排最前，其余保持按面积从大到小
+    wins = sorted(wins, key=lambda w: 0 if (w.get("title") or "").strip() == TARGET else 1)
+    restored: list[tuple[int, str]] = []
     for w in wins:
         hwnd = w["hwnd"]
         if not w["visible"]:
             try:
                 winapi.user32.ShowWindow(wt.HWND(hwnd), 8)   # SW_SHOWNA：显示但不激活
                 time.sleep(0.35)
-                restored = (restored or []) + [(hwnd, "hide")]
+                restored.append((hwnd, "hide"))
             except Exception:
                 pass
         elif w["iconic"]:
             try:
                 winapi.user32.ShowWindow(wt.HWND(hwnd), 9)   # SW_RESTORE
                 time.sleep(0.35)
-                restored = (restored or []) + [(hwnd, "min")]
+                restored.append((hwnd, "min"))
             except Exception:
                 pass
         rect = _window_rect(hwnd)
@@ -1306,20 +1331,34 @@ def _op_send(u: _U, cfg, text: str) -> dict:
             continue
         if _looks_logged_out(nodes):
             continue
-        if any(TARGET in n.name for n in nodes):
-            target = {"hwnd": hwnd, "rect": rect}
-            break
+        title = (w.get("title") or "").strip()
+        if title == TARGET or any(TARGET in n.name for n in nodes):
+            return {"hwnd": hwnd, "rect": rect, "title": title}, "", restored
+    return None, "微信未登录，或窗口里找不到「文件传输助手」", restored
+
+
+def _op_send(u: _U, cfg, text: str) -> dict:
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "detail": "消息内容为空"}
+    chunks = split_chunks(text, _cfg_num(cfg, "wechat.chunk", 1200), _cfg_num(cfg, "wechat.max_reply", 4000))
+    if not chunks:
+        return {"ok": False, "detail": "消息内容为空"}
+    target, why, restored = _locate_chat(u, cfg)
     if target is None:
-        _restore_windows(restored)
-        return {"ok": False, "detail": "微信未登录，或窗口里找不到「文件传输助手」"}
-    hwnd, rect = target["hwnd"], target["rect"]
+        return {"ok": False, "detail": why}
+    hwnd, rect, title = target["hwnd"], target["rect"], target["title"]
     try:
-        if not _parse_chat(nodes, rect).opened:
-            if not _ensure_open(u, hwnd, rect, nodes):
+        try:
+            nodes = _collect_all(u, hwnd)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "detail": f"读不到微信窗口：{e}"}
+        if not _parse_chat(nodes, rect, title).opened:
+            if not _ensure_open(u, hwnd, rect, nodes, title):
                 return {"ok": False, "detail": "没能切到「文件传输助手」会话"}
         sent = 0
         for i, chunk in enumerate(chunks):
-            ok, info = _send_chunk(u, hwnd, rect, chunk)
+            ok, info = _send_chunk(u, hwnd, rect, chunk, title)
             if not ok:
                 return {"ok": False, "detail": f"第 {i + 1} 条没发出去：{info}", "sent": sent}
             sent += 1
@@ -1327,6 +1366,347 @@ def _op_send(u: _U, cfg, text: str) -> dict:
         return {"ok": True, "detail": f"已发送 {sent} 条", "sent": sent}
     finally:
         _restore_windows(restored)
+
+
+# ================================================================ 发文件
+# 微信 4.x（Qt）往输入框粘贴文件（CF_HDROP + Ctrl+V）没反应，可靠路线是：
+#   点输入区左下角「发送文件」按钮（Qt 的 UIA Invoke 无效，要前置窗口真实点击）→ 系统文件选择框
+#   → 文件名输入框（Edit，AutomationId=1148）填绝对路径（必须反斜杠）→ 点「打开(O)」
+#   → 附件卡片出现在输入区 → 点「发送」→ 聊天记录里出现文件气泡（ChatBubbleItemView）。
+# 文件消息气泡的 Name 形如「文件\nxxx.docx\n37.2K\n微信电脑版」，上传中多一段「进度: 10%…上传中」，
+# 出现不带「上传中/进度」的同名气泡才算发送成功。
+
+WX_FILE_MAX = 20
+
+
+def deliverable_files(outputs: list[dict] | None, already_sent=()) -> list[str]:
+    """从本轮产出卡片里挑出要发回微信的结果文件：Word / Excel / PPT / PDF / 压缩包等（存在且没发过）。"""
+    sent = {os.path.normcase(os.path.abspath(p)) for p in (already_sent or []) if p}
+    out: list[str] = []
+    for c in outputs or []:
+        p = str((c or {}).get("path") or "").strip()
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if not os.path.isfile(ap):
+            continue
+        if os.path.splitext(ap)[1].lower() not in WX_SEND_EXT:
+            continue
+        if os.path.normcase(ap) in sent:
+            continue
+        if ap not in out:
+            out.append(ap)
+    return out
+
+
+def snapshot_dir(dirpath: str, exts=None) -> dict[str, tuple[int, int]]:
+    """给目录拍快照：{文件名: (mtime_ns, size)}，只看结果文件扩展名（exts 为 None 时看全部文件）。"""
+    out: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(dirpath) as it:
+            for e in it:
+                try:
+                    if not e.is_file():
+                        continue
+                    if exts is not None and os.path.splitext(e.name)[1].lower() not in exts:
+                        continue
+                    st = e.stat()
+                    out[e.name] = (int(st.st_mtime_ns), int(st.st_size))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def new_files_since(dirpath: str, before: dict, exts=None) -> list[str]:
+    """对比 before 快照，返回目录里新增或刚改过的文件绝对路径。"""
+    after = snapshot_dir(dirpath, exts)
+    return [os.path.abspath(os.path.join(dirpath, name))
+            for name, sig in after.items() if name not in before or before[name] != sig]
+
+
+def normalize_files(paths) -> tuple[list[str], str]:
+    """整理要发的文件路径（支持空前缀、引号、~、环境变量）→ (绝对路径列表, 错误说明)。"""
+    if isinstance(paths, str):
+        paths = [paths]
+    out: list[str] = []
+    missing: list[str] = []
+    for raw in paths or []:
+        p = str(raw or "").strip().strip('"').strip("'")
+        if not p:
+            continue
+        p = os.path.expandvars(os.path.expanduser(p))
+        ap = os.path.abspath(p)
+        if not os.path.isfile(ap):
+            missing.append(p)
+            continue
+        if ap not in out:
+            out.append(ap)
+    if missing:
+        return [], "找不到文件：" + "、".join(missing[:3])
+    if not out:
+        return [], "没给要发送的文件路径"
+    return out[:WX_FILE_MAX], ""
+
+
+def _file_key(path: str) -> str:
+    """文件气泡里用来认这个文件的关键字：文件名（去扩展名）归一化后前 10 个字。"""
+    name = os.path.basename(path)
+    stem = os.path.splitext(name)[0] or name
+    return _norm_text(stem)[:10] or _norm_text(name)[:10]
+
+
+def _file_bubbles(nodes: list[Node], path: str, list_node: Node | None = None) -> list[Node]:
+    key = _file_key(path)
+    if not key:
+        return []
+    out: list[Node] = []
+    for n in nodes:
+        if "ChatBubbleItemView" not in (n.cls or ""):
+            continue
+        nm = n.name or ""
+        if "文件" not in nm or key not in _norm_text(nm):
+            continue
+        if list_node is not None and not (list_node.left - 12 <= n.cx <= list_node.right + 12
+                                          and list_node.top - 24 <= n.cy <= list_node.bottom + 10):
+            continue
+        out.append(n)
+    return out
+
+
+def _uploading(name: str) -> bool:
+    return ("上传中" in (name or "")) or ("进度" in (name or "")) or ("%" in (name or ""))
+
+
+def _msg_list_node(nodes: list[Node]) -> Node | None:
+    best = None
+    for n in nodes:
+        if n.aid == "chat_message_list" and n.w >= 40 and n.h >= 30:
+            if best is None or n.area > best.area:
+                best = n
+    return best
+
+
+def _wait_dialog(u: _U, hwnd: int, timeout: float = 4.0):
+    """等「发送文件」弹出的系统文件选择框出现 → (文件名输入框, 打开按钮)。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            ns = _collect_all(u, hwnd)
+        except Exception:
+            ns = []
+        edit = None
+        for n in ns:
+            if n.cls == "Edit" and (n.aid == "1148" or "文件名" in (n.name or "")) and n.w >= 60:
+                if edit is None or n.area > edit.area:
+                    edit = n
+        btn = None
+        for n in ns:
+            nm = (n.name or "").strip()
+            if n.cls == "Button" and (nm.startswith("打开") or nm.startswith("Open")) and n.w >= 12:
+                btn = n
+                break
+        if edit is not None and btn is not None:
+            return edit, btn
+        time.sleep(0.2)
+    return None, None
+
+
+def _close_dialog(u: _U, hwnd: int) -> None:
+    """兜底关掉文件选择框：先 Enter 关掉可能的「文件名无效」提示框，再 Esc 关选择框。"""
+    for _ in range(2):
+        try:
+            _press_esc()
+        except Exception:
+            pass
+        time.sleep(0.35)
+        try:
+            ns = _collect_all(u, hwnd)
+        except Exception:
+            break
+        if not any(n.cls == "Edit" and n.aid == "1148" for n in ns):
+            break
+
+
+def _wait_file_sent(u: _U, hwnd: int, path: str, before_done: int, timeout: float = 20.0,
+                    upload_timeout: float = 120.0) -> tuple[bool, str]:
+    """等文件消息气泡出现在聊天记录里（出现不带「上传中」的同名气泡 → 成功）。"""
+    t0 = time.time()
+    last = ""
+    while time.time() - t0 < upload_timeout:
+        try:
+            ns = _collect_all(u, hwnd)
+        except Exception:
+            ns = []
+        lst = _msg_list_node(ns)
+        bubs = _file_bubbles(ns, path, lst)
+        done = [b for b in bubs if not _uploading(b.name)]
+        if len(done) > before_done:
+            return True, "ok"
+        if any(_uploading(b.name) for b in bubs):
+            last = "还在上传"
+            time.sleep(0.6)
+            continue
+        if time.time() - t0 > timeout:
+            break
+        time.sleep(0.35)
+    return False, last or "发送后没在聊天记录里看到这个文件"
+
+
+def _send_one_file(u: _U, hwnd: int, rect: tuple[int, int, int, int], win_title: str,
+                   path: str) -> tuple[bool, str]:
+    try:
+        nodes = _collect_all(u, hwnd)
+    except Exception as e:  # noqa: BLE001
+        return False, f"读不到微信窗口：{e}"
+    view = _parse_chat(nodes, rect, win_title)
+    if not view.opened:
+        if not _ensure_open(u, hwnd, rect, nodes, win_title):
+            return False, "没能切到「文件传输助手」会话"
+        try:
+            nodes = _collect_all(u, hwnd)
+        except Exception as e:  # noqa: BLE001
+            return False, f"读不到微信窗口：{e}"
+
+    btn = None
+    for n in nodes:
+        if (n.name or "").strip() == "发送文件" and n.w >= 8 and n.h >= 8:
+            if btn is None or n.area > btn.area:
+                btn = n
+    if btn is None:
+        return False, "找不到「发送文件」按钮"
+
+    # 发送前已有几个同名文件气泡（去重：以前发过同名的，只看数量有没有多出来）
+    before_done = len([b for b in _file_bubbles(nodes, path, _msg_list_node(nodes)) if not _uploading(b.name)])
+
+    edit = open_btn = None
+    for attempt in range(2):
+        if not _force_foreground(hwnd):
+            return False, "微信窗口没能前置"
+        time.sleep(0.15 + 0.25 * attempt)
+        _mouse_click(btn.cx, btn.cy)
+        edit, open_btn = _wait_dialog(u, hwnd, 3.0)
+        if edit is not None and open_btn is not None:
+            break
+    if edit is None or open_btn is None:
+        return False, "点了「发送文件」但没弹出文件选择框"
+
+    U = u.U
+    try:
+        vp = _cast_pattern(edit.el, U.UIA_ValuePatternId, U.IUIAutomationValuePattern)
+    except Exception:
+        vp = None
+    if vp is None:
+        _close_dialog(u, hwnd)
+        return False, "文件选择框里找不到文件名输入框"
+
+    # 路径必须是反斜杠的绝对路径（正斜杠会被系统对话框判「文件名无效」）
+    full = os.path.abspath(path)
+    fname = os.path.basename(full)
+    try:
+        vp.SetValue(full)
+        time.sleep(0.2)
+        if fname not in (vp.CurrentValue or ""):
+            # 个别系统对话框不接受 UIA 写值：退回到点输入框 + 剪贴板粘贴文件名
+            old_clip = winapi.clipboard_get()
+            try:
+                _mouse_click(edit.cx, edit.cy)
+                time.sleep(0.12)
+                winapi.clipboard_set(full)
+                _key_combo(VK_CONTROL, VK_A)
+                time.sleep(0.05)
+                _key_combo(VK_CONTROL, VK_V)
+                time.sleep(0.25)
+            finally:
+                try:
+                    if old_clip:
+                        winapi.clipboard_set(old_clip)
+                except Exception:
+                    pass
+    except Exception as e:  # noqa: BLE001
+        log.debug("写文件名失败: %s", e)
+        _close_dialog(u, hwnd)
+        return False, "文件名填不进去"
+
+    try:
+        ip = _cast_pattern(open_btn.el, U.UIA_InvokePatternId, U.IUIAutomationInvokePattern)
+        if ip is not None:
+            ip.Invoke()
+        else:
+            _force_foreground(hwnd)
+            time.sleep(0.1)
+            _mouse_click(open_btn.cx, open_btn.cy)
+    except Exception as e:  # noqa: BLE001
+        log.debug("点「打开」失败: %s", e)
+
+    # 等文件选择框关闭（附件挂进输入区）
+    closed = False
+    end = time.time() + 5.0
+    while time.time() < end:
+        try:
+            ns = _collect_all(u, hwnd)
+        except Exception:
+            ns = []
+        if not any(n.cls == "Edit" and n.aid == "1148" for n in ns):
+            closed = True
+            break
+        time.sleep(0.2)
+    if not closed:
+        _close_dialog(u, hwnd)
+        return False, "文件选择框没有关闭（可能路径无效或有提示框）"
+
+    # 附件卡片在控件树里不暴露文字，给界面 0.6 秒挂上去，再点「发送」
+    time.sleep(0.6)
+    sent = False
+    info = ""
+    for attempt in range(2):
+        try:
+            ns = _collect_all(u, hwnd)
+        except Exception:
+            ns = []
+        v = _parse_chat(ns, rect, win_title)
+        snd = v.send
+        if snd is None:
+            continue
+        if attempt == 0:
+            _post_click(hwnd, snd.cx, snd.cy)       # 后台点，不抢焦点
+        else:
+            if not _force_foreground(hwnd):
+                break
+            time.sleep(0.12)
+            _mouse_click(snd.cx, snd.cy)
+        ok, info = _wait_file_sent(u, hwnd, full, before_done, timeout=3.5 if attempt == 0 else 20.0)
+        if ok:
+            sent = True
+            break
+    if not sent:
+        return False, info or "点了发送但没看到文件消息"
+    return True, "ok"
+
+
+def _op_send_files(u: _U, cfg, paths) -> dict:
+    files, err = normalize_files(paths)
+    if err:
+        return {"ok": False, "detail": err, "sent": []}
+    target, why, restored = _locate_chat(u, cfg)
+    if target is None:
+        return {"ok": False, "detail": why, "sent": []}
+    hwnd, rect, title = target["hwnd"], target["rect"], target["title"]
+    sent: list[str] = []
+    try:
+        for i, path in enumerate(files):
+            ok, info = _send_one_file(u, hwnd, rect, title, path)
+            if not ok:
+                return {"ok": False, "sent": sent,
+                        "detail": f"第 {i + 1} 个文件（{os.path.basename(path)}）没发出去：{info}"}
+            sent.append(path)
+            time.sleep(0.35)
+        names = "、".join(os.path.basename(p) for p in sent)
+        return {"ok": True, "detail": f"已发送 {len(sent)} 个文件：{names}", "sent": sent}
+    finally:
+        _restore_windows(restored)
+
 
 
 # ================================================================ 扫描
@@ -1352,25 +1732,43 @@ def _op_scan(u: _U) -> dict:
     saw_shell = False
     saw_shell_hwnd = 0
     main = None
+    # 第一优先：「文件传输助手」被拖出来成了独立聊天窗口（顶层标题就是它）——直接监听这个窗口
     for w in vis:
+        if (w.get("title") or "").strip() != TARGET:
+            continue
         try:
             nodes = _collect_all(u, w["hwnd"])
         except Exception as e:  # noqa: BLE001
-            log.debug("遍历微信窗口失败: %s", e)
+            log.debug("遍历独立聊天窗口失败: %s", e)
             continue
         if _looks_logged_out(nodes):
             saw_login = True
             continue
-        if any(TARGET in n.name for n in nodes):
+        v = _parse_chat(nodes, w["rect"], w["title"])
+        if v.input is not None or v.msgs:
             main = (w, nodes)
             break
-        if _is_shell_tree(nodes):
-            saw_shell = True
-            saw_shell_hwnd = w["hwnd"]
-        elif main is None and any(n.aid == "chat_input_field" for n in nodes):
-            # 已登录的主窗口，只是当前不在「文件传输助手」会话：先记下，后面由 _ensure_open
-            # 自动切过去（搜索框搜出来再点开）
-            main = (w, nodes)
+    # 其次：主窗口里的会话（当前正停在「文件传输助手」）
+    if main is None:
+        for w in vis:
+            try:
+                nodes = _collect_all(u, w["hwnd"])
+            except Exception as e:  # noqa: BLE001
+                log.debug("遍历微信窗口失败: %s", e)
+                continue
+            if _looks_logged_out(nodes):
+                saw_login = True
+                continue
+            if any(TARGET in n.name for n in nodes):
+                main = (w, nodes)
+                break
+            if _is_shell_tree(nodes):
+                saw_shell = True
+                saw_shell_hwnd = w["hwnd"]
+            elif main is None and any(n.aid == "chat_input_field" for n in nodes):
+                # 已登录的主窗口，只是当前不在「文件传输助手」会话：先记下，后面由 _ensure_open
+                # 自动切过去（搜索框搜出来再点开）
+                main = (w, nodes)
     if main is None:
         if saw_login:
             return {"state": "logged_out", "detail": "微信还没登录（或已在其他设备下线）", "msgs": []}
@@ -1380,12 +1778,13 @@ def _op_scan(u: _U) -> dict:
         return {"state": "not_found", "detail": "微信窗口里没找到「文件传输助手」会话", "msgs": []}
     w, nodes = main
     rect = w["rect"]
-    view = _parse_chat(nodes, rect)
+    title = (w.get("title") or "").strip()
+    view = _parse_chat(nodes, rect, title)
     if not view.opened:
         try:
-            if _ensure_open(u, w["hwnd"], rect, nodes):
+            if _ensure_open(u, w["hwnd"], rect, nodes, title):
                 nodes = _collect_all(u, w["hwnd"])
-                view = _parse_chat(nodes, rect)
+                view = _parse_chat(nodes, rect, title)
         except Exception as e:  # noqa: BLE001
             log.debug("切换会话失败: %s", e)
     if not view.opened:
@@ -1454,6 +1853,21 @@ def send_now(cfg, text: str) -> str:
     return f"发到微信没成功：{res.get('detail') or '原因不明'}"
 
 
+def send_files_now(cfg, paths) -> str:
+    """同步把本地文件（Word/Excel/PPT/PDF/压缩包等）发到文件传输助手（给工具/命令行/主程序用）。"""
+    try:
+        res = _call(_op_send_files, cfg, paths)
+    except Exception as e:  # noqa: BLE001
+        log.exception("微信发文件失败")
+        return f"发到微信没成功：{e}"
+    if res.get("ok"):
+        return f"已发到微信文件传输助手（{res.get('detail', '发送成功')}）。"
+    extra = ""
+    if res.get("sent"):
+        extra = f"（已发出 {len(res['sent'])} 个）"
+    return f"发到微信没成功{extra}：{res.get('detail') or '原因不明'}"
+
+
 def _new_message_index(prev: list[str], cur: list[str]) -> int | None:
     """对比上次与本次的消息签名序列，返回第一条新消息下标；对不上返回 None（需要重建基线）。"""
     if not prev:
@@ -1473,13 +1887,17 @@ def _new_message_index(prev: list[str], cur: list[str]) -> int | None:
 
 
 class Watcher(threading.Thread):
-    """后台轮询线程：扫描「文件传输助手」的新指令并回调；同时把回发的文本发出去。"""
+    """后台轮询线程：扫描「文件传输助手」的新指令并回调；同时把回发的文本 / 结果文件发出去。
+
+    出站队列 _outbox 里两种条目：("text", 文本) 与 ("files", [路径…])，由本线程顺序发，
+    保证文字和文件不会抢同一个微信窗口（也避免和轮询的 UIA 操作并发）。
+    """
 
     def __init__(self, cfg, on_command: Callable[[str], None]):
         super().__init__(name="wechat-watch", daemon=True)
         self.cfg = cfg
         self.on_command = on_command
-        self._outbox: "queue.Queue[str]" = queue.Queue()
+        self._outbox: "queue.Queue[tuple]" = queue.Queue()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._prev: list[str] | None = None
@@ -1494,7 +1912,13 @@ class Watcher(threading.Thread):
     # ---- 对外 ----
     def send(self, text: str) -> None:
         if text and text.strip():
-            self._outbox.put(text.strip())
+            self._outbox.put(("text", text.strip()))
+            self._wake.set()
+
+    def send_files(self, paths) -> None:
+        files, _err = normalize_files(paths)
+        if files:
+            self._outbox.put(("files", files))
             self._wake.set()
 
     def poke(self) -> None:
@@ -1532,9 +1956,24 @@ class Watcher(threading.Thread):
     def _drain_outbox(self) -> None:
         while True:
             try:
-                text = self._outbox.get_nowait()
+                item = self._outbox.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(item, tuple) and item and item[0] == "files":
+                files = list(item[1])
+                try:
+                    res = _call(_op_send_files, self.cfg, files)
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "detail": str(e)}
+                label = "文件：" + "、".join(os.path.basename(p) for p in files)
+                self.last_send = {"at": time.time(), "ok": bool(res.get("ok")),
+                                  "detail": res.get("detail", ""), "text": label[:40], "files": files}
+                log.info("wechat send files -> %s", self.last_send)
+                if not res.get("ok"):
+                    self._set_status(self.status.get("state", "error"),
+                                     f"发文件到微信失败：{res.get('detail')}")
+                continue
+            text = item[1] if isinstance(item, tuple) and len(item) > 1 else str(item)
             self._remember_sent(text)
             try:
                 res = _call(_op_send, self.cfg, text)
@@ -1638,7 +2077,7 @@ def _op_probe(u: _U, dump: int = 0) -> str:
         lines.append(f"  控件 {len(nodes)} 个；空壳树={_is_shell_tree(nodes)}；登录窗={_looks_logged_out(nodes)}；"
                      f"含文件传输助手={any(TARGET in n.name for n in nodes)}；chat_input_field={inp_desc}")
         lines.append(f"  Qt 无障碍门控字节：{_gate_status(w['hwnd'])}")
-        view = _parse_chat(nodes, w["rect"])
+        view = _parse_chat(nodes, w["rect"], w["title"])
         lines.append(f"  解析：opened={view.opened} 当前会话={view.chat_title!r} chat_left={view.chat_left} "
                      f"header_bottom={view.header_bottom} input_top={view.input_top} msgs={len(view.msgs)} "
                      f"sessions={len(view.sessions)} input={'有' if view.input is not None else '无'} "
@@ -1662,6 +2101,7 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true", help="打印微信窗口控件树摘要（排查用）")
     ap.add_argument("--dump", type=int, default=0, help="配合 --probe：列出前 N 个控件")
     ap.add_argument("--send", default="", help="发一条测试消息到文件传输助手")
+    ap.add_argument("--send-file", action="append", default=[], help="把一个本地文件发到文件传输助手（可重复传多个）")
     ap.add_argument("--fix", action="store_true",
                     help="打开微信控件树：热写 Weixin.dll 无障碍门控字节（当场生效）；不行再写讲述人运行标记并提示重启微信")
     args = ap.parse_args(argv)
@@ -1693,6 +2133,9 @@ def _cli(argv: list[str] | None = None) -> int:
         return 0
     if args.send:
         print(send_now(cfg, args.send))
+        return 0
+    if args.send_file:
+        print(send_files_now(cfg, args.send_file))
         return 0
     if args.probe:
         print(_call(_op_probe, args.dump))

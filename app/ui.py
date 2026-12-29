@@ -1110,6 +1110,31 @@ class AgentApp:
 
         threading.Thread(target=work, name="wx-send", daemon=True).start()
 
+    def _wx_send_files_async(self, paths: list[str]) -> None:
+        files = [p for p in (paths or []) if p and os.path.isfile(p)]
+        if not files:
+            return
+        w = getattr(self, "wx", None)
+        if w is not None and w.is_alive():
+            w.send_files(files)
+            return
+
+        def work() -> None:
+            try:
+                wechat_mod.send_files_now(self.cfg, files)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="wx-send-file", daemon=True).start()
+
+    def _wx_output_files(self, outs: list[dict]) -> list[str]:
+        """本轮产出里要回发微信的结果文件（Word/Excel/PPT/PDF/压缩包等；模型本轮已发过的跳过）。"""
+        try:
+            sent = getattr(self.brain.tools, "wechat_sent_files", []) or []
+        except Exception:
+            sent = []
+        return wechat_mod.deliverable_files(outs, sent)
+
     def _handle_wechat_command(self, cmd: str) -> None:
         cmd = (cmd or "").strip()
         if not cmd:
@@ -1137,6 +1162,17 @@ class AgentApp:
         self.set_state("thinking")
         self.set_status("处理微信指令…", VIOLET)
         self.chat.set_typing(True)
+        try:
+            self.brain.tools.wechat_sent_files = []   # 新一轮指令：重新记录本轮已通过工具发过微信的文件
+        except Exception:
+            pass
+        # 给 outputs 目录拍个快照：除了登记成产出卡片的文件，直接写进 outputs 的 zip 等新文件也要回发
+        try:
+            from .logs import data_dir
+            out_dir = str(data_dir() / "outputs")
+        except Exception:
+            out_dir = ""
+        out_before = wechat_mod.snapshot_dir(out_dir, wechat_mod.WX_SEND_EXT) if out_dir else {}
         if self.cfg.get("wechat.ack", True):
             short = cmd if len(cmd) <= 40 else cmd[:40] + "…"
             self._wx_send_async(f"收到，正在处理：{short}")
@@ -1147,7 +1183,18 @@ class AgentApp:
                 offline = self.brain.last_offline and self.cfg.has_llm
             except Exception as e:  # noqa: BLE001
                 out, offline = f"出了点状况：{e}", False
-            self.q.put(("reply", out, offline))
+            try:
+                outs = self.brain.tools.pop_outputs()
+            except Exception:
+                outs = []
+            if out_dir:
+                seen = {os.path.normcase(os.path.abspath(str(c.get("path") or ""))) for c in outs}
+                for p in wechat_mod.new_files_since(out_dir, out_before, wechat_mod.WX_SEND_EXT):
+                    if os.path.normcase(p) not in seen:
+                        seen.add(os.path.normcase(p))
+                        outs.append({"kind": "file", "title": os.path.basename(p), "path": p,
+                                     "sub": "生成文件"})
+            self.q.put(("reply", out, offline, outs))
 
         threading.Thread(target=work, name="brain-wx", daemon=True).start()
 
@@ -1200,8 +1247,15 @@ class AgentApp:
             if offline:
                 self.chat.add_note("（大模型这轮没连上，已用本地模式回答）")
             self.chat.add("assistant", text)
+            if len(item) > 3:
+                outs = item[3] or []          # 微信指令线程已经取走产出（含 outputs 里新出现的结果文件）
+            else:
+                try:
+                    outs = self.brain.tools.pop_outputs()
+                except Exception:
+                    outs = []
             try:
-                for card in self.brain.tools.pop_outputs():
+                for card in outs:
                     self.chat.add_card(card.get("title", "产出文件"), card.get("sub", ""), card.get("path", ""))
             except Exception:
                 pass
@@ -1212,6 +1266,14 @@ class AgentApp:
             if self._wx_reply_pending:
                 self._wx_reply_pending = False
                 self._wx_send_async(text)
+                # 微信指令办完：本轮生成的 Word / Excel / PPT / PDF / 压缩包等结果文件也发回文件传输助手
+                files = self._wx_output_files(outs)
+                if files:
+                    try:
+                        self.chat.add_note("把结果文件发到微信文件传输助手：" + "、".join(os.path.basename(p) for p in files))
+                    except Exception:
+                        pass
+                    self._wx_send_files_async(files)
             if getattr(getattr(self.brain, "tools", None), "restart_requested", False):
                 try:
                     self.brain.tools.restart_requested = False

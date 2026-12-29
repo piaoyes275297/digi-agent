@@ -152,6 +152,12 @@ SCHEMA: list[dict] = [
     _fn("wechat_send", "给电脑端微信的「文件传输助手」发一条消息（用户说发到微信 / 微信文件传输助手 / 给我微信发消息时用）。"
                        "只能发纯文本；会通过界面自动化操作，微信需要已登录。",
         {"text": {"type": "string", "description": "要发送的消息正文（纯文本）"}}, ["text"]),
+    _fn("wechat_send_file", "把本地文件（Word / Excel / PPT / PDF / 压缩包等）通过电脑端微信的「文件传输助手」发出去。"
+                            "用户在微信里说「把它发给我 / 发到微信 / 发到这个文件传输助手上 / 传给我」，或让你把某个文件发到微信时用："
+                            "先用 search_files 等找到文件，再传它的绝对路径。可以一次发多个文件。会通过界面自动化点「发送文件」并发送，微信需已登录。",
+        {"paths": {"type": "array", "items": {"type": "string"}, "description": "要发送的文件绝对路径列表"},
+         "path": {"type": "string", "description": "单个文件路径（只发一个文件时用）"}},
+        []),
     _fn("wechat_status", "查看微信「文件传输助手」唤醒词监听的状态：监听开没开、微信是否登录、当前会话是否打开、最近收到的指令。", {}),
     _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
         {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
@@ -226,6 +232,7 @@ class Tools:
                 fn["description"] = fn["description"].replace("Z:\\信息部工作", root_txt)
         self.activity: list[str] = []
         self.outputs: list[dict] = []
+        self.wechat_sent_files: list[str] = []   # 本轮已经通过 wechat_send_file 发过微信的文件（自动回发时去重）
         self.restricted = False
         self.restart_requested = False
 
@@ -552,6 +559,25 @@ class Tools:
         if not text:
             return "没给要发的消息内容。"
         return wechat.send_now(self.cfg, text[:4000])
+
+    def _t_wechat_send_file(self, paths=None, path=None) -> str:
+        """把文件发到微信文件传输助手（模型可能把 paths 写成字符串、或用 path 传单个文件，都接住）。"""
+        from . import wechat
+        raw: list[str] = []
+        for v in (paths, path):
+            if isinstance(v, str):
+                raw.append(v)
+            elif isinstance(v, (list, tuple)):
+                raw.extend(str(x) for x in v)
+        files, err = wechat.normalize_files(raw)
+        if err:
+            return err + "（微信发文件要传存在的文件绝对路径，比如 C:////Users////…////桌面////xxx.docx）"
+        out = wechat.send_files_now(self.cfg, files)
+        if out.startswith("已发到微信"):
+            for p in files:
+                if p not in self.wechat_sent_files:
+                    self.wechat_sent_files.append(p)
+        return out
 
     def _t_wechat_status(self) -> str:
         from . import wechat
