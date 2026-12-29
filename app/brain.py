@@ -56,7 +56,7 @@ class Brain:
 
     # ------------------------------------------------------------ 入口
 
-    def reply(self, text: str) -> str:
+    def reply(self, text: str, skill: dict | None = None) -> str:
         text = (text or "").strip()
         if not text:
             return ""
@@ -69,17 +69,31 @@ class Brain:
         except Exception:  # noqa: BLE001
             pass
         self.history.append({"role": "user", "content": text})
+        sid = ""
+        extra = ""
+        if isinstance(skill, dict) and (skill.get("id") or skill.get("name")):
+            sid = str(skill.get("id") or skill.get("name")).strip()
+            sname = str(skill.get("name") or sid).strip()
+            extra = (f"\n\n【本轮指定技能】用户已在输入框选用技能「{sname}」（id: {sid}）。"
+                     f"本轮必须先调用 read_skill(name=\"{sid}\") 读取完整步骤，再严格按步骤执行；"
+                     "配套文件用 read_skill_file 读，需要跑脚本用 run_command。")
         if self.cfg.has_llm:
             try:
-                out = self._llm_reply(text)
+                out = self._llm_reply(text, extra=extra)
                 self.last_offline = False
             except Exception as e:  # noqa: BLE001
                 log.warning("大模型调用失败，转本地: %s", e)
                 self.last_offline = True
-                out = self._offline_reply(text)
+                if sid:
+                    out = self.tools.dispatch("read_skill", {"name": sid})
+                else:
+                    out = self._offline_reply(text)
         else:
             self.last_offline = True
-            out = self._offline_reply(text)
+            if sid:
+                out = self.tools.dispatch("read_skill", {"name": sid})
+            else:
+                out = self._offline_reply(text)
         self.history.append({"role": "assistant", "content": out})
         self._trim()
         return out
@@ -131,9 +145,9 @@ class Brain:
         return ("\n\n【本轮资料库预检索结果】以下片段由系统按问题自动检索，可能相关也可能不对口；"
                 "引用前请核对，必要时再用 search_archive / read_document 查证：\n" + block)
 
-    def _llm_reply(self, user_text: str) -> str:
+    def _llm_reply(self, user_text: str, extra: str = "") -> str:
         ctx = self._context_for(user_text)
-        messages: list[dict] = [{"role": "system", "content": self.system_prompt + ctx}]
+        messages: list[dict] = [{"role": "system", "content": self.system_prompt + ctx + (extra or "")}]
         messages += self.history
         rounds = max(1, int(self.cfg.get("llm.max_rounds", 28)))
         max_calls = max(4, int(self.cfg.get("llm.max_tool_calls", 40)))

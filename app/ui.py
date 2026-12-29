@@ -75,6 +75,33 @@ def round_rect(cv: tk.Canvas, x1, y1, x2, y2, r, **kw):
     return cv.create_polygon(pts, smooth=True, **kw)
 
 
+def draw_skill_icon(cv: tk.Canvas, x: float, y: float, color: str, size: float = 14, tags=()):
+    """在 Canvas 上画一个技能小图标（魔法棒 + 两颗星光），(x, y) 为 14×14 的左上角。"""
+    s = size / 14.0
+    cv.create_line(x + 1.5 * s, y + 12.5 * s, x + 9.2 * s, y + 4.8 * s, fill=color,
+                   width=max(1.6, 1.9 * s), capstyle="round", tags=tags)
+    cv.create_polygon(
+        x + 10.8 * s, y + 0.8 * s, x + 11.8 * s, y + 3.1 * s, x + 14.1 * s, y + 4.1 * s,
+        x + 11.8 * s, y + 5.1 * s, x + 10.8 * s, y + 7.4 * s, x + 9.8 * s, y + 5.1 * s,
+        x + 7.5 * s, y + 4.1 * s, x + 9.8 * s, y + 3.1 * s,
+        fill=color, outline="", tags=tags)
+    cv.create_polygon(
+        x + 12.4 * s, y + 9.4 * s, x + 12.9 * s, y + 10.4 * s, x + 13.9 * s, y + 10.9 * s,
+        x + 12.9 * s, y + 11.4 * s, x + 12.4 * s, y + 12.4 * s, x + 11.9 * s, y + 11.4 * s,
+        x + 10.9 * s, y + 10.9 * s, x + 11.9 * s, y + 10.4 * s,
+        fill=color, outline="", tags=tags)
+
+
+def fit_skill_name(name: str, font, max_w: int) -> str:
+    name = " ".join(str(name or "").split())
+    if font.measure(name) <= max_w:
+        return name
+    out = name
+    while out and font.measure(out + "…") > max_w:
+        out = out[:-1]
+    return (out + "…") if out else "…"
+
+
 class ChatView(tk.Frame):
     """对话区：hud = 气泡 + 卡片；script = 剧本式居中。"""
 
@@ -134,6 +161,27 @@ class ChatView(tk.Frame):
         self.messages.append(("card", {"title": title, "sub": sub, "path": path}))
         self._render()
         self._follow()
+
+    def add_skill(self, name: str, sid: str = "") -> None:
+        """插入一条「使用技能」胶囊标识（图标 + 技能名）。"""
+        name = str(name or "").strip()
+        if not name:
+            return
+        self.messages.append(("skill", {"name": name, "id": str(sid or "")}))
+        self._render()
+        self._follow()
+
+    def _skill_pill_w(self, name: str, max_w: int) -> int:
+        nm = fit_skill_name(name, self.font_small, max_w)
+        return 9 + 15 + 6 + self.font_small.measure(nm) + 13
+
+    def _skill_pill(self, cv, x: float, y: float, name: str, max_w: int) -> int:
+        nm = fit_skill_name(name, self.font_small, max_w)
+        pw = 9 + 15 + 6 + self.font_small.measure(nm) + 13
+        round_rect(cv, x, y, x + pw, y + 26, 13, fill="#0b2a3a", outline="#2a7f9e")
+        draw_skill_icon(cv, x + 9, y + 6, CYAN, 14)
+        cv.create_text(x + 30, y + 13, text=nm, anchor="w", fill="#c9f1ff", font=self.font_small)
+        return pw
 
     def _follow(self) -> None:
         """新消息进来后滚到底（延后一拍，等 Tk 重算 scrollregion）。"""
@@ -402,6 +450,12 @@ class ChatView(tk.Frame):
                 cv.tag_bind(tag, "<Button-1>", lambda e, p=payload.get("path", ""): self._open_card(p))
                 y += ch + 20
                 continue
+            if role == "skill":
+                nm = str((payload or {}).get("name", "")) if isinstance(payload, dict) else str(payload)
+                pw = self._skill_pill_w(nm, int(col * 0.7))
+                self._skill_pill(cv, w / 2 - pw / 2, y, nm, int(col * 0.7))
+                y += 26 + 16
+                continue
             is_user = role == "user"
             font = self.app.font_user if is_user else self.app.font_ai
             fill = "#7d94a6" if is_user else "#e9f7fe"
@@ -476,6 +530,11 @@ class ChatView(tk.Frame):
                 cv.tag_bind(tag, "<Button-1>", lambda e, p=payload.get("path", ""): self._open_card(p))
                 y += ch + gap
                 continue
+            if role == "skill":
+                nm = str((payload or {}).get("name", "")) if isinstance(payload, dict) else str(payload)
+                self._skill_pill(cv, 48, y, nm, int(maxw * 0.62))
+                y += 26 + gap - 2
+                continue
             is_user = role == "user"
             text = str(payload)
             self._texts[idx] = text
@@ -527,6 +586,8 @@ class AgentApp:
         self.wx = None
         self._wx_reply_pending = False
         self._wx_pending: list[str] = []
+        self._input_skill: dict | None = None   # 输入框里已选中的技能（@ 选出来的）
+        self._round_skill: str = ""             # 本轮已显示过徽章的技能 id（避免重复）
         self._wx_reply_prefix = ""
         self._sched_pending: list[dict] = []
         self._settings_wx_cb = None
@@ -818,6 +879,8 @@ class AgentApp:
             self.send_btn = tk.Label(row, text="↑", bg=BG, fg=CYAN_DEEP, font=self.font_title, cursor="hand2")
             self.send_btn.pack(side="right", padx=(0, 2))
             self.send_btn.bind("<Button-1>", lambda e: self.send())
+            self.script_chip = tk.Label(row, text="", bg="#0b2a3a", fg="#c9f1ff", font=self.font_small,
+                                        padx=10, pady=2)
             self.entry = tk.Entry(row, bg=BG, fg=TEXT, insertbackground=CYAN, relief="flat",
                                   font=self.font_ai, bd=0, highlightthickness=0, disabledbackground=BG)
             self.entry.pack(side="left", fill="x", expand=True, ipady=3)
@@ -866,11 +929,24 @@ class AgentApp:
         if w < 60:
             return
         cv.delete("deco")
+        cv.delete("skillchip")
         round_rect(cv, 1, 1, w - 1, h - 1, 12, fill=PANEL2, outline=LINE, tags="deco")
         cv.create_line(16, h - 1, 92, h - 1, fill=CYAN_DEEP, tags="deco")
         cv.coords(self.send_window, w - 12, h // 2)
-        self.entry_window_w = max(80, w - 58 - 76)
-        cv.coords(self.entry_window, 58, h // 2)
+        x0 = 58
+        sk = getattr(self, "_input_skill", None)
+        if sk:
+            nm = fit_skill_name(str(sk.get("name", "")), self.font_small, max(48, int(w * 0.42)))
+            pill_w = 9 + 15 + 6 + self.font_small.measure(nm) + 13
+            py = (h - 26) // 2
+            round_rect(cv, 54, py, 54 + pill_w, py + 26, 13, fill="#0b2a3a", outline="#2a7f9e",
+                       tags="skillchip")
+            draw_skill_icon(cv, 63, py + 6, CYAN, 14, tags="skillchip")
+            cv.create_text(84, py + 13, text=nm, anchor="w", fill="#c9f1ff", font=self.font_small,
+                           tags="skillchip")
+            x0 = 54 + pill_w + 8
+        self.entry_window_w = max(80, w - x0 - 76)
+        cv.coords(self.entry_window, x0, h // 2)
         cv.itemconfigure(self.entry_window, width=self.entry_window_w)
         cv.tag_lower("deco")
 
@@ -896,6 +972,17 @@ class AgentApp:
             self.entry.delete(0, "end")
             self.entry.configure(fg=TEXT)
             self._placeholder_on = False
+        ch = getattr(e, "char", "") or ""
+        if ch == "@" and not (getattr(e, "state", 0) & 0x4):
+            before = self.entry.get()
+            if not before.strip() or before.endswith((" ", "\u3000")):
+                self._popup_skill_menu()
+                return "break"
+        if ch == "\x08" and getattr(self, "_input_skill", None) and not self._placeholder_on:
+            if not self.entry.get():
+                self._clear_input_skill()
+                return "break"
+        return None
 
     def _on_ctrl_c(self, event):
         w = event.widget
@@ -964,6 +1051,74 @@ class AgentApp:
         finally:
             m.grab_release()
         return "break"
+
+    def _refresh_skill_chip(self) -> None:
+        """输入框里的技能胶囊跟随 self._input_skill 重绘。"""
+        if getattr(self, "input_cv", None) is not None:
+            try:
+                self._paint_input()
+            except Exception:
+                pass
+        chip = getattr(self, "script_chip", None)
+        if chip is not None:
+            try:
+                if self._input_skill:
+                    chip.configure(text="✎ " + self._input_skill["name"])
+                    chip.pack(side="left", padx=(0, 6), before=self.entry)
+                else:
+                    chip.pack_forget()
+            except Exception:
+                pass
+
+    def _popup_skill_menu(self) -> None:
+        try:
+            items = [s for s in skills_mod.scan() if s.get("enabled") and not s.get("error")]
+        except Exception:
+            items = []
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=TEXT,
+                    activebackground=CYAN_DEEP, activeforeground="#eafcff", bd=0)
+        if items:
+            m.add_command(label="选择要用的技能（发送时生效）", state="disabled")
+            m.add_separator()
+            cur = (self._input_skill or {}).get("id")
+            for s in items:
+                mark = "✓ " if cur == s.get("id") else "   "
+                m.add_command(label=f"{mark}{s['name']}", command=lambda s=s: self._set_input_skill(s))
+        else:
+            m.add_command(label="还没有启用的技能（设置 → 技能 可安装）", state="disabled")
+        if self._input_skill:
+            m.add_separator()
+            m.add_command(label="取消使用技能", command=self._clear_input_skill)
+        try:
+            x = self.entry.winfo_rootx()
+            y = self.entry.winfo_rooty() + self.entry.winfo_height()
+        except Exception:
+            x = y = 0
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+
+    def _set_input_skill(self, s: dict) -> None:
+        name = str((s or {}).get("name", "")).strip()
+        if not name:
+            return
+        self._input_skill = {"id": str((s or {}).get("id", "")), "name": name}
+        self._clear_placeholder()
+        try:
+            self.entry.focus_set()
+            self.entry.icursor("end")
+        except Exception:
+            pass
+        self._refresh_skill_chip()
+        self.set_status(f"已选技能 · {name}（发送时生效）", CYAN)
+
+    def _clear_input_skill(self) -> None:
+        if not getattr(self, "_input_skill", None):
+            return
+        self._input_skill = None
+        self._refresh_skill_chip()
+        self.set_status("已取消技能", MUTED)
 
     def _prefill(self, text: str) -> None:
         self.entry.focus_set()
@@ -1124,18 +1279,26 @@ class AgentApp:
             pass
 
     def send(self, text: str | None = None) -> None:
+        from_entry = text is None
         raw = text if text is not None else self.entry.get()
         text = (raw or "").strip()
         if self._placeholder_on and text == self._ph_text:
             text = ""
         if not text or self.busy:
             return
+        skill = getattr(self, "_input_skill", None) if from_entry else None
         self.awake_stop.set()
         self.entry.delete(0, "end")
         self._placeholder_on = False
         self.entry.configure(fg=TEXT)
+        if skill:
+            self._input_skill = None
+            self._refresh_skill_chip()
         self._show_placeholder()
         self.chat.add("user", text)
+        self._round_skill = str((skill or {}).get("id", "") or "")
+        if skill:
+            self.chat.add_skill(skill.get("name", ""), skill.get("id", ""))
         self.busy = True
         self.set_state("thinking")
         self.set_status("分析中…", VIOLET)
@@ -1143,7 +1306,7 @@ class AgentApp:
 
         def work():
             try:
-                out = self.brain.reply(text)
+                out = self.brain.reply(text, skill=skill)
                 offline = self.brain.last_offline and self.cfg.has_llm
             except Exception as e:  # noqa: BLE001
                 out, offline = f"出了点状况：{e}", False
@@ -1427,6 +1590,7 @@ class AgentApp:
             self._handle_wechat_command("")
             return
         self.awake_stop.set()
+        self._round_skill = ""
         self.chat.add("user", f"【微信】{cmd}")
         self.busy = True
         self._wx_reply_pending = True
@@ -1513,6 +1677,7 @@ class AgentApp:
         name = task.get("name") or "定时任务"
         deliver = "wechat" if str(task.get("deliver") or "wechat").lower() in ("wechat", "微信", "wx") else "local"
         self.awake_stop.set()
+        self._round_skill = ""
         self.chat.add("user", f"【定时·{name}】{prompt}")
         self.busy = True
         self._wx_reply_pending = deliver == "wechat"
@@ -1675,6 +1840,17 @@ class AgentApp:
                 self._run_next_pending()
         elif kind == "tool":
             name, args = item[1], item[2]
+            if name == "read_skill":
+                want = str((args or {}).get("name", "") or "").strip()
+                hit = skills_mod.find(want) if want else None
+                sname = str((hit or {}).get("name") or want).strip()
+                sid = str((hit or {}).get("id") or "")
+                if sname:
+                    if not (sid and sid == getattr(self, "_round_skill", "")):
+                        self.chat.add_skill(sname, sid)
+                        self._round_skill = sid
+                    self.set_status(f"使用技能 · {sname}", CYAN)
+                    return
             label = self._tool_label(name, args)
             if label:
                 self.set_status(label, VIOLET)
