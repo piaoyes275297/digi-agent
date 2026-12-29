@@ -101,6 +101,15 @@ class ChatView(tk.Frame):
         self.canvas.bind("<Configure>", self._on_resize)
         self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
         self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+        self._rows: list[dict] = []
+        self._texts: dict[int, str] = {}
+        self._sel = None
+        self._sel_anchor = None
+        self._dragging = False
+        self.canvas.bind("<Button-1>", self._sel_start)
+        self.canvas.bind("<B1-Motion>", self._sel_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._sel_end)
+        self.canvas.bind("<Button-3>", self._chat_menu)
 
     def add(self, role: str, text: str) -> None:
         if role == "assistant":
@@ -151,27 +160,43 @@ class ChatView(tk.Frame):
                 self.after_cancel(self._relayout_job)
             self._relayout_job = self.after(90, self._render)
 
-    def _wrap(self, text: str, font: tkfont.Font, maxw: int) -> list[str]:
-        out: list[str] = []
+    def _wrap_spans(self, text: str, font: tkfont.Font, maxw: int) -> list[tuple[str, int, int]]:
+        """折行并记下每行对应原文的 [start, end) 下标，供选中 / 复制还原原文。"""
+        out: list[tuple[str, int, int]] = []
+        pos = 0
         for para in text.split("\n"):
             if not para:
-                out.append("")
+                out.append(("", pos, pos))
+                pos += 1
                 continue
             cur = ""
-            for ch in para:
+            start = pos
+            i = 0
+            n = len(para)
+            while i < n:
+                ch = para[i]
                 if font.measure(cur + ch) <= maxw:
                     cur += ch
-                else:
-                    if ch.isascii() and (ch.isalnum() or ch in ".,!?"):
-                        idx = cur.rfind(" ")
-                        if idx > len(cur) * 0.4:
-                            out.append(cur[:idx])
-                            cur = cur[idx + 1:] + ch
-                            continue
-                    out.append(cur)
-                    cur = ch
-            out.append(cur)
+                    i += 1
+                    continue
+                if ch.isascii() and (ch.isalnum() or ch in ".,!?"):
+                    idx = cur.rfind(" ")
+                    if idx > len(cur) * 0.4:
+                        out.append((cur[:idx], start, start + idx))
+                        start = start + idx + 1
+                        cur = cur[idx + 1:] + ch
+                        i += 1
+                        continue
+                out.append((cur, start, start + len(cur)))
+                start += len(cur)
+                cur = ch
+                i += 1
+            out.append((cur, start, start + len(cur)))
+            pos += n + 1
         return out
+
+    def _wrap(self, text: str, font: tkfont.Font, maxw: int) -> list[str]:
+        return [ln for ln, _s, _e in self._wrap_spans(text, font, maxw)]
 
     def _open_card(self, path: str) -> None:
         try:
@@ -182,6 +207,162 @@ class ChatView(tk.Frame):
         except Exception as e:  # noqa: BLE001
             messagebox.showinfo("打不开", f"{e}\n{path}", parent=self)
 
+    # ------------------------------------------------------------ 选择与复制
+
+    def selection_text(self) -> str:
+        """当前拖选的文字（还原成消息原文，跨折行 / 跨消息）。"""
+        if not self._sel or not self._rows:
+            return ""
+        (a, ac), (b, bc) = self._sel
+        if (a, ac) > (b, bc):
+            a, ac, b, bc = b, bc, a, ac
+        out: list[str] = []
+        cur_msg = None
+        buf = ""
+        for i in range(a, min(b, len(self._rows) - 1) + 1):
+            r = self._rows[i]
+            src = self._texts.get(r["msg"], "")
+            s = r["start"] + (ac if i == a else 0)
+            e = r["start"] + (bc if i == b else len(r["text"]))
+            s = max(r["start"], min(s, r["end"]))
+            e = max(r["start"], min(e, r["end"]))
+            piece = src[s:e]
+            if r["msg"] != cur_msg:
+                if cur_msg is not None:
+                    out.append(buf)
+                cur_msg = r["msg"]
+                buf = piece
+            else:
+                buf += piece
+        if cur_msg is not None:
+            out.append(buf)
+        return "\n".join(out)
+
+    def _to_clipboard(self, text: str) -> str:
+        if text:
+            try:
+                self.app.root.clipboard_clear()
+                self.app.root.clipboard_append(text)
+            except Exception:
+                pass
+        return text
+
+    def copy_selection(self) -> str:
+        return self._to_clipboard(self.selection_text())
+
+    def copy_message(self, idx: int) -> str:
+        return self._to_clipboard(str(self._texts.get(idx, "")))
+
+    def copy_all(self) -> str:
+        parts = [str(self._texts[k]) for k in sorted(self._texts) if self._texts.get(k)]
+        return self._to_clipboard("\n\n".join(parts))
+
+    def select_all(self) -> None:
+        if not self._rows:
+            return
+        last = self._rows[-1]
+        self._sel = ((0, 0), (len(self._rows) - 1, len(last["text"])))
+        self._paint_sel()
+
+    def _hit(self, cx: float, cy: float):
+        """画布坐标 -> (行下标, 列号)；点在行外时取纵向最近的一行。"""
+        if not self._rows:
+            return None
+        idx = 0
+        best = None
+        for i, r in enumerate(self._rows):
+            if r["y"] <= cy < r["y"] + r["h"]:
+                idx = i
+                best = 0
+                break
+            d = min(abs(cy - r["y"]), abs(cy - (r["y"] + r["h"])))
+            if best is None or d < best:
+                best = d
+                idx = i
+        r = self._rows[idx]
+        target = cx - r["x"]
+        acc = 0.0
+        col = 0
+        for ch in r["text"]:
+            w = r["font"].measure(ch)
+            if target < acc + w / 2:
+                break
+            acc += w
+            col += 1
+        return idx, col
+
+    def _sel_start(self, event):
+        try:
+            self.canvas.focus_set()
+        except Exception:
+            pass
+        hit = self._hit(event.x, event.y)
+        self._sel_anchor = hit
+        self._dragging = bool(hit)
+        self._sel = None
+        self.canvas.delete("selhl")
+
+    def _sel_drag(self, event):
+        if not self._dragging or not self._sel_anchor or not self._rows:
+            return
+        hit = self._hit(event.x, event.y)
+        if hit is None:
+            return
+        a, b = self._sel_anchor, hit
+        if a > b:
+            a, b = b, a
+        self._sel = (a, b)
+        self._paint_sel()
+
+    def _sel_end(self, event):
+        self._dragging = False
+
+    def _paint_sel(self) -> None:
+        cv = self.canvas
+        cv.delete("selhl")
+        if not self._sel or not self._rows:
+            return
+        (a, ac), (b, bc) = self._sel
+        if (a, ac) > (b, bc):
+            a, ac, b, bc = b, bc, a, ac
+        for i in range(a, min(b, len(self._rows) - 1) + 1):
+            r = self._rows[i]
+            ln = r["text"]
+            c1 = ac if i == a else 0
+            c2 = bc if i == b else len(ln)
+            c1 = max(0, min(c1, len(ln)))
+            c2 = max(0, min(c2, len(ln)))
+            if i == a == b and c2 <= c1:
+                continue
+            x1 = r["x"] + r["font"].measure(ln[:c1])
+            x2 = r["x"] + r["font"].measure(ln[:c2])
+            if x2 - x1 < 4:
+                x2 = x1 + 4
+            cv.create_rectangle(x1, r["y"], x2, r["y"] + r["h"], fill="#2aa8d8", outline="",
+                                stipple="gray50", tags="selhl")
+
+    def _chat_menu(self, event):
+        m = tk.Menu(self, tearoff=0, bg=PANEL2, fg=TEXT,
+                    activebackground=CYAN_DEEP, activeforeground="#eafcff", bd=0)
+        sel = self.selection_text()
+        hit = self._hit(event.x, event.y)
+        if sel:
+            m.add_command(label="复制选中内容", command=self.copy_selection)
+        if hit:
+            msg_idx = self._rows[hit[0]]["msg"]
+            m.add_command(label="复制这条消息", command=lambda i=msg_idx: self.copy_message(i))
+        m.add_command(label="复制全部对话", command=self.copy_all)
+        m.add_command(label="全选对话", command=self.select_all)
+        m.add_separator()
+        m.add_command(label="清空对话", command=lambda: self.app.clear_chat())
+        m.add_command(label="设置", command=lambda: self.app.open_settings())
+        m.add_command(label="退出", command=lambda: self.app.quit())
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
     # ------------------------------------------------------------ 剧本式
 
     def _render_script(self) -> None:
@@ -191,6 +372,9 @@ class ChatView(tk.Frame):
         except Exception:
             at_bottom = True
         cv.delete("all")
+        self._rows = []
+        self._texts = {}
+        self._sel = None
         w = max(cv.winfo_width(), 200)
         col = min(int(w * 0.76), int(660 * self.app.scale))
         y = 24
@@ -221,9 +405,12 @@ class ChatView(tk.Frame):
             is_user = role == "user"
             font = self.app.font_user if is_user else self.app.font_ai
             fill = "#7d94a6" if is_user else "#e9f7fe"
-            lines = self._wrap(str(payload), font, col)
-            for ln in lines:
+            self._texts[idx] = str(payload)
+            for ln, st, en in self._wrap_spans(str(payload), font, col):
                 cv.create_text(w / 2, y, text=ln, anchor="n", fill=fill, font=font)
+                self._rows.append({"msg": idx, "text": ln, "start": st, "end": en,
+                                   "x": w / 2 - font.measure(ln) / 2, "y": y,
+                                   "h": font.metrics("linespace"), "font": font})
                 y += font.metrics("linespace") + 7
             if role == "assistant":
                 y += 4
@@ -250,6 +437,9 @@ class ChatView(tk.Frame):
         except Exception:
             at_bottom = True
         cv.delete("all")
+        self._rows = []
+        self._texts = {}
+        self._sel = None
         w = max(cv.winfo_width(), 120)
         if w <= 120:
             w = 420
@@ -288,8 +478,10 @@ class ChatView(tk.Frame):
                 continue
             is_user = role == "user"
             text = str(payload)
+            self._texts[idx] = text
             avail = maxw - 2 * pad
-            lines = self._wrap(text, self.font, avail)
+            spans = self._wrap_spans(text, self.font, avail)
+            lines = [s[0] for s in spans]
             tw = max((self.font.measure(l) for l in lines), default=10)
             th = len(lines) * line
             bw, bh = tw + 2 * pad, th + 2 * pad - 4
@@ -306,6 +498,9 @@ class ChatView(tk.Frame):
                 x2 = x1 + bw
                 round_rect(cv, x1, y, x2, y + bh, 15, fill=BUBBLE_AI, outline=BUBBLE_AI_LINE)
                 cv.create_text(x1 + pad, y + pad - 2, text="\n".join(lines), anchor="nw", fill=TEXT, font=self.font)
+            for i, (ln, st, en) in enumerate(spans):
+                self._rows.append({"msg": idx, "text": ln, "start": st, "end": en,
+                                   "x": x1 + pad, "y": y + pad - 2 + i * line, "h": line, "font": self.font})
             y += bh + gap
         if self._typing:
             x1 = 20 + 28
@@ -630,6 +825,8 @@ class AgentApp:
             self.entry.bind("<Key>", self._entry_key)
             self.entry.bind("<FocusIn>", self._entry_focus_in)
             self.entry.bind("<FocusOut>", self._entry_focus_out)
+            self.entry.bind("<Button-3>", self._entry_menu)
+            self.entry.bind("<<Paste>>", self._entry_paste)
             self._ph_text = f"吩咐{self.agent_name}干活…（Enter 发送）"
             self._placeholder_on = False
             self._show_placeholder()
@@ -651,6 +848,8 @@ class AgentApp:
         self.entry.bind("<Key>", self._entry_key)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
+        self.entry.bind("<Button-3>", self._entry_menu)
+        self.entry.bind("<<Paste>>", self._entry_paste)
         self.entry_window = self.input_cv.create_window(58, self._input_h // 2, window=self.entry, anchor="w", height=26)
         self._placeholder_on = False
         self._ph_text = f"吩咐{self.agent_name}干活…  (Enter 发送)"
@@ -698,6 +897,74 @@ class AgentApp:
             self.entry.configure(fg=TEXT)
             self._placeholder_on = False
 
+    def _on_ctrl_c(self, event):
+        w = event.widget
+        if isinstance(w, (tk.Entry, ttk.Entry)):
+            return None
+        txt = self.chat.selection_text()
+        if txt:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(txt)
+            except Exception:
+                pass
+            return "break"
+        return None
+
+    def _clear_placeholder(self) -> None:
+        if getattr(self, "_placeholder_on", False):
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=TEXT)
+            self._placeholder_on = False
+
+    def _entry_paste(self, _e=None):
+        self._clear_placeholder()
+
+    def _entry_menu(self, event):
+        w = event.widget
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=TEXT,
+                    activebackground=CYAN_DEEP, activeforeground="#eafcff", bd=0)
+
+        def do_copy():
+            if getattr(self, "_placeholder_on", False):
+                return
+            try:
+                w.event_generate("<<Copy>>")
+            except Exception:
+                pass
+
+        def do_paste():
+            self._clear_placeholder()
+            try:
+                w.event_generate("<<Paste>>")
+            except Exception:
+                pass
+
+        def do_select():
+            self._clear_placeholder()
+            w.select_range(0, "end")
+            w.icursor("end")
+
+        def do_cut():
+            if getattr(self, "_placeholder_on", False):
+                return
+            try:
+                w.event_generate("<<Cut>>")
+            except Exception:
+                pass
+
+        m.add_command(label="剪切", command=do_cut)
+        m.add_command(label="复制", command=do_copy)
+        m.add_command(label="粘贴", command=do_paste)
+        m.add_command(label="全选", command=do_select)
+        m.add_separator()
+        m.add_command(label="清空输入框", command=lambda: (self._clear_placeholder(), self._show_placeholder()))
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+        return "break"
+
     def _prefill(self, text: str) -> None:
         self.entry.focus_set()
         self._placeholder_on = False
@@ -710,6 +977,7 @@ class AgentApp:
         self.root.bind("<Control-space>", lambda e: self.toggle_mic())
         self.root.bind("<Escape>", lambda e: (self.awake_stop.set(), self.speaker.stop()))
         self.root.bind("<Control-comma>", lambda e: self.open_settings())
+        self.root.bind("<Control-c>", self._on_ctrl_c)
         self.root.bind("<Button-3>", self._context_menu)
         self.root.bind("<Unmap>", self._on_unmap)
         self.root.bind("<Map>", self._on_map)
