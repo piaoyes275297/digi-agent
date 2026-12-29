@@ -5,7 +5,9 @@
 2. 发现新消息里含唤醒词（默认 = 名字重复两遍，如「小信小信」），把唤醒词后面的内容当指令交给主程序执行；
 3. 执行结果（超长自动分段）通过 UIA 写回文件传输助手的输入框并发送。
 
-只做界面层的读与发送：不读微信数据库、不注入进程、不修改微信文件。
+只做界面层的读与发送：不读微信数据库、不注入代码、不修改微信文件。
+为打开微信 4.x 的控件树，会向运行中的 Weixin.dll 热写 1 个无障碍门控字节
+（`wechat.hot_gate` 可关，见下面「控件树与无障碍门控」）。
 """
 from __future__ import annotations
 
@@ -13,9 +15,12 @@ import ctypes
 import ctypes.wintypes as wt
 import gc
 import hashlib
+import json
 import logging
+import os
 import queue
 import re
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
@@ -40,15 +45,19 @@ _OPS = threading.RLock()          # 所有 UIA 操作串行，避免两个线程
 _MOD = None
 _MOD_LOCK = threading.Lock()
 
-# ---------------------------------------------------------------- 控件树与读屏标记
+# ---------------------------------------------------------------- 控件树与无障碍门控
 # 微信 4.x（Qt 自绘）默认不向 UI Automation 暴露控件树：窗口里只有 1 个空壳节点
 # （MMUIRenderSubWindowHW），没有输入框、会话列表和消息文本，UIA 读到的是「空壳树」。
-# 实测（微信 4.2.1.57）：运行中改 Windows「屏幕阅读器」标志 SPI_SETSCREENREADER 没用；
-# 微信只在**启动那一刻**看当前用户的「讲述人运行标记」
+# 实测（微信 4.2.1.57）真正决定控件树开不开的是 Weixin.dll 数据段里的 1 字节
+# 「Qt 无障碍门控」（QAccessible 响应 WM_GETOBJECT 前先看它：0=空壳，1=立刻物化整棵
+# mmui:: 控件树；每次微信重启都会归零）。检测到空壳树时直接对运行中的微信进程把这
+# 1 个字节热写成 1（不注入代码/不挂钩子），当场生效、不用重启微信——见下面
+# hot_activate_gate()。
+#
+# 兜底：微信只在启动那一刻看当前用户的「讲述人运行标记」
 #     HKCU\Software\Microsoft\Narrator\NoRoam\RunningState  (REG_DWORD)
-# 是不是 1——是 1 才把控件树物化出来（mmui::MainWindow / chat_input_field / 会话项 / 消息）。
-# 所以做法是：发现空壳树就把这个标记写成 1（只动当前用户，不用管理员），然后请用户把
-# 微信完全退出再重新打开一次；微信重启后控件树就完整了，之后不用再动它。
+# 是否为 1。热激活没成功时，把这个标记写成 1（只动当前用户，不用管理员），请用户把
+# 微信完全退出再重新打开一次。
 
 _NARRATOR_KEY = r"Software\Microsoft\Narrator\NoRoam"
 _NARRATOR_VAL = "RunningState"
@@ -94,6 +103,390 @@ def ensure_marker(cfg=None) -> bool:
         if ok:
             log.info("已写入讲述人运行标记 RunningState=1（需把微信完全退出再重开一次才生效）")
         return ok
+
+
+# ---------------------------------------------------------------- Qt 无障碍门控字节（热激活）
+# 在 Weixin.dll 里定位门控字节：找引用 qt.accessibility.core 的代码岛，匹配
+# `test rcx,rcx ; jz ... ; cmp byte ptr [rip+disp32], 0 ; jz ...` 形状，目标地址 =
+# CMP 指令 RVA + 7 + disp32，且必须落在可写段。特征来自 wechatauto-replica 的
+# accessibility.py（同一套 Qt gate，微信 4.1.x/4.2.x 通用）。扫描一次约 1 秒，
+# 结果按 DLL 身份（版本目录 + 大小 + mtime）缓存到 data/wechat_gate.json。
+
+_GATE_LOCK = threading.RLock()
+_GATE_FAILED_AT: dict[str, float] = {}      # 进程 key -> 上次热激活失败时间（冷却用）
+_GATE_RETRY_SEC = 30.0
+_PROCESS_VM_OPERATION = 0x0008
+_PROCESS_VM_READ = 0x0010
+_PROCESS_VM_WRITE = 0x0020
+_PROCESS_QUERY_INFORMATION = 0x0400
+_TH32CS_SNAPMODULE = 0x00000008
+_TH32CS_SNAPMODULE32 = 0x00000010
+_MEM_EXECUTE = 0x20000000
+_MEM_WRITE = 0x80000000
+_GATE_CORE_STRING = b"qt.accessibility.core"
+_GATE_PATTERN = re.compile(
+    rb"\x48\x85\xc9\x0f\x84....\x80\x3d(?P<disp>.{4})\x00\x0f\x84", re.DOTALL)
+
+
+def _gate_cache_path():
+    from pathlib import Path
+    return Path(__file__).resolve().parent.parent / "data" / "wechat_gate.json"
+
+
+def _gate_cache_read() -> dict:
+    try:
+        with open(_gate_cache_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _gate_cache_put(identity: str, **fields) -> None:
+    try:
+        with _GATE_LOCK:
+            d = _gate_cache_read()
+            ent = d.get(identity) if isinstance(d.get(identity), dict) else {}
+            ent.update(fields)
+            d[identity] = ent
+            p = _gate_cache_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, p)
+    except Exception:  # noqa: BLE001
+        log.debug("gate 缓存写盘失败（不影响功能）", exc_info=True)
+
+
+def _pe_sections(data: bytes) -> list[dict]:
+    try:
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return []
+        n = struct.unpack_from("<H", data, pe + 6)[0]
+        opt = struct.unpack_from("<H", data, pe + 20)[0]
+        so = pe + 24 + opt
+        out = []
+        for i in range(n):
+            o = so + i * 40
+            name = data[o:o + 8].split(b"\0", 1)[0].decode("ascii", "ignore")
+            vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, o + 8)
+            chars = struct.unpack_from("<I", data, o + 36)[0]
+            out.append({"name": name, "rva": va, "vsize": vsize, "raw": rptr,
+                        "rsize": rsize, "chars": chars})
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _gate_rip_xrefs(data: bytes, secs: list[dict], target_rva: int) -> list[int]:
+    """可执行段里以 RIP 相对寻址 LEA 引用 target_rva 的指令 RVA（有 numpy 走向量化）。"""
+    try:
+        import numpy as np
+    except Exception:  # noqa: BLE001
+        return []
+    a = np.frombuffer(data, dtype=np.uint8)
+    n = a.size
+    if n < 16:
+        return []
+    p8d = np.flatnonzero(a == 0x8D)
+    p8d = p8d[(p8d >= 1) & (p8d <= n - 7)]
+    if p8d.size == 0:
+        return []
+    modrm = np.zeros(256, dtype=bool)
+    modrm[[0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D]] = True
+    p8d = p8d[modrm[a[p8d + 1]]]
+    if p8d.size == 0:
+        return []
+    rex = (a[p8d - 1] >= 0x40) & (a[p8d - 1] <= 0x4F)
+    b = a[p8d[:, None] + np.arange(2, 6)].astype(np.int64)
+    disp = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24)
+    disp -= (disp >= 0x80000000) << 32
+    total = p8d + disp
+    out: list[int] = []
+    for s in secs:
+        if not (s["chars"] & _MEM_EXECUTE):
+            continue
+        start, end = s["raw"], min(len(data), s["raw"] + s["rsize"])
+        if end - start < 8:
+            continue
+        k = target_rva - s["rva"] + start - 6
+        hit = total == k
+        plain = hit & (p8d >= start) & (p8d <= end - 8)
+        out += (s["rva"] + p8d[plain] - start).tolist()
+        wrex = hit & rex & (p8d >= start + 1) & (p8d <= end - 7)
+        out += (s["rva"] + p8d[wrex] - start - 1).tolist()
+    return out
+
+
+def _gate_scan(dll_path: str) -> list[int]:
+    """扫描 Weixin.dll，按可信度返回无障碍门控字节的 RVA 候选（空 = 找不到）。"""
+    try:
+        with open(dll_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    secs = _pe_sections(data)
+    if not secs:
+        return []
+
+    def off2rva(off: int):
+        for s in secs:
+            if s["raw"] <= off < s["raw"] + s["rsize"]:
+                return s["rva"] + off - s["raw"]
+        return None
+
+    def sec_of(rva: int):
+        for s in secs:
+            if s["rva"] <= rva < s["rva"] + max(s["vsize"], s["rsize"]):
+                return s
+        return None
+
+    core_off = data.find(_GATE_CORE_STRING)
+    xrefs: list[int] = []
+    if core_off >= 0:
+        cr = off2rva(core_off)
+        if cr is not None:
+            xrefs = _gate_rip_xrefs(data, secs, cr)
+    cands: list[tuple[int, int]] = []
+    for m in _GATE_PATTERN.finditer(data):
+        mr = off2rva(m.start())
+        dr = off2rva(m.start("disp"))
+        if mr is None or dr is None:
+            continue
+        s = sec_of(mr)
+        if not s or not (s["chars"] & _MEM_EXECUTE):
+            continue
+        cmp_rva = dr - 2
+        disp = struct.unpack("<i", m.group("disp"))[0]
+        tgt = cmp_rva + 7 + disp
+        ts = sec_of(tgt)
+        if not ts or not (ts["chars"] & _MEM_WRITE):
+            continue
+        dist = min(abs(mr - x) for x in xrefs) if xrefs else 0x7FFFFFFF
+        cands.append((dist, tgt))
+    if not cands:
+        return []
+    cands.sort()
+    near = [t for d, t in cands if d <= 0x20000]
+    return list(dict.fromkeys(near or [t for _d, t in cands]))
+
+
+class _MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong), ("th32ModuleID", ctypes.c_ulong),
+        ("th32ProcessID", ctypes.c_ulong), ("GlblcntUsage", ctypes.c_ulong),
+        ("ProccntUsage", ctypes.c_ulong), ("modBaseAddr", ctypes.POINTER(ctypes.c_ubyte)),
+        ("modBaseSize", ctypes.c_ulong), ("hModule", ctypes.c_void_p),
+        ("szModule", ctypes.c_wchar * 256), ("szExePath", ctypes.c_wchar * 260),
+    ]
+
+
+def _k32():
+    k = ctypes.windll.kernel32
+    k.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k.OpenProcess.restype = wt.HANDLE
+    k.CloseHandle.argtypes = [wt.HANDLE]
+    k.CloseHandle.restype = wt.BOOL
+    k.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    k.ReadProcessMemory.restype = wt.BOOL
+    k.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    k.WriteProcessMemory.restype = wt.BOOL
+    k.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k.Module32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+    k.Module32FirstW.restype = wt.BOOL
+    k.Module32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+    k.Module32NextW.restype = wt.BOOL
+    return k
+
+
+def _pid_of_window(hwnd: int) -> int:
+    pid = wt.DWORD(0)
+    try:
+        ctypes.windll.user32.GetWindowThreadProcessId(wt.HWND(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _weixin_dll_module(pid: int):
+    """枚举进程模块，返回 (Weixin.dll 基址, 路径)；找不到返回 None。"""
+    k = _k32()
+    snap = k.CreateToolhelp32Snapshot(_TH32CS_SNAPMODULE | _TH32CS_SNAPMODULE32, int(pid))
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        ent = _MODULEENTRY32W()
+        ent.dwSize = ctypes.sizeof(ent)
+        if not k.Module32FirstW(snap, ctypes.byref(ent)):
+            return None
+        while True:
+            if (ent.szModule or "").lower() == "weixin.dll":
+                base = ctypes.cast(ent.modBaseAddr, ctypes.c_void_p).value or 0
+                return int(base), ent.szExePath or ""
+            if not k.Module32NextW(snap, ctypes.byref(ent)):
+                break
+    finally:
+        k.CloseHandle(snap)
+    return None
+
+
+def _read_proc_byte(h, addr: int):
+    buf = (ctypes.c_ubyte * 1)()
+    n = ctypes.c_size_t(0)
+    ok = _k32().ReadProcessMemory(h, ctypes.c_void_p(int(addr)), buf, 1, ctypes.byref(n))
+    return int(buf[0]) if ok and n.value == 1 else None
+
+
+def _write_proc_byte(h, addr: int, value: int) -> bool:
+    buf = (ctypes.c_ubyte * 1)(int(value) & 0xFF)
+    n = ctypes.c_size_t(0)
+    ok = _k32().WriteProcessMemory(h, ctypes.c_void_p(int(addr)), buf, 1, ctypes.byref(n))
+    return bool(ok and n.value == 1)
+
+
+def _mmui_present(hwnd: int, timeout: float = 1.0) -> bool:
+    """控件树是否已物化（出现 mmui:: 节点且不再是空壳树）。"""
+    deadline = time.time() + max(0.1, float(timeout))
+    while True:
+        try:
+            nodes = _call(_collect_all, int(hwnd))
+            if any((n.cls or "").startswith("mmui::") for n in nodes) and not _is_shell_tree(nodes):
+                return True
+        except Exception:  # noqa: BLE001
+            log.debug("检查 mmui 控件树失败", exc_info=True)
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def _gate_identity(dll_path: str) -> str:
+    try:
+        st = os.stat(dll_path)
+        return f"{os.path.basename(os.path.dirname(dll_path))}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return dll_path
+
+
+def hot_activate_gate(cfg=None, hwnd=None, force: bool = False) -> bool:
+    """把运行中微信的 Weixin.dll 无障碍门控字节热写为 1，让控件树立刻物化。
+
+    返回 True = 控件树已经物化（本次写入成功或字节本来就是 1）。
+    只改 1 个字节的运行时标志位，不注入代码、不挂钩子；失败会把字节写回原值。
+    `wechat.hot_gate=False` 时不做（`force=True` 的 --fix 除外）。
+    """
+    if not force:
+        try:
+            if cfg is not None and not bool(cfg.get("wechat.hot_gate", True)):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    if not hwnd:
+        try:
+            wins = _all_wechat_windows()
+        except Exception:  # noqa: BLE001
+            wins = []
+        pick = [w for w in wins if w.get("visible")] or wins
+        if not pick:
+            return False
+        hwnd = int(max(pick, key=lambda w: (w["rect"][2] - w["rect"][0]) * (w["rect"][3] - w["rect"][1]))["hwnd"])
+    hwnd = int(hwnd)
+    pid = _pid_of_window(hwnd)
+    if not pid:
+        return False
+    pkey = str(pid)
+    if not force and time.time() - _GATE_FAILED_AT.get(pkey, 0.0) < _GATE_RETRY_SEC:
+        return False
+    mod = _weixin_dll_module(pid)
+    if not mod:
+        log.info("热激活控件树：找不到 Weixin.dll 模块（PID %s）", pid)
+        _GATE_FAILED_AT[pkey] = time.time()
+        return False
+    base, dll_path = mod
+    identity = _gate_identity(dll_path)
+    with _GATE_LOCK:
+        ent = _gate_cache_read().get(identity, {})
+        if not isinstance(ent, dict):
+            ent = {}
+        cands: list[int] = []
+        if isinstance(ent.get("verified"), int):
+            cands.append(int(ent["verified"]))
+        for c in ent.get("candidates") or []:
+            if isinstance(c, int) and c not in cands:
+                cands.append(int(c))
+        if not cands:
+            cands = _gate_scan(dll_path)
+            if cands:
+                _gate_cache_put(identity, candidates=cands)
+    if not cands:
+        log.info("热激活控件树：Weixin.dll 里找不到无障碍门控字节（%s）", os.path.basename(os.path.dirname(dll_path)))
+        _GATE_FAILED_AT[pkey] = time.time()
+        return False
+    k = _k32()
+    h = k.OpenProcess(_PROCESS_QUERY_INFORMATION | _PROCESS_VM_READ | _PROCESS_VM_WRITE | _PROCESS_VM_OPERATION,
+                      False, pid)
+    if not h:
+        log.info("热激活控件树：OpenProcess 失败（PID %s，err=%s）", pid, ctypes.get_last_error())
+        _GATE_FAILED_AT[pkey] = time.time()
+        return False
+    try:
+        for rva in cands[:4]:
+            addr = int(base) + int(rva)
+            cur = _read_proc_byte(h, addr)
+            if cur is None:
+                continue
+            if cur == 1:
+                if _mmui_present(hwnd, 0.5):
+                    _GATE_FAILED_AT.pop(pkey, None)
+                    return True
+                continue
+            if not _write_proc_byte(h, addr, 1):
+                continue
+            log.info("热激活控件树：微信 PID=%s Weixin.dll+0x%x %s → 1", pid, rva, cur)
+            if _mmui_present(hwnd, 1.0):
+                _gate_cache_put(identity, verified=int(rva))
+                _GATE_FAILED_AT.pop(pkey, None)
+                log.info("控件树已物化（门控字节 Weixin.dll+0x%x）", rva)
+                return True
+            # 候选不对：写回原值，再试下一个
+            _write_proc_byte(h, addr, cur)
+        _GATE_FAILED_AT[pkey] = time.time()
+        return False
+    finally:
+        k.CloseHandle(h)
+
+
+def _gate_status(hwnd: int) -> str:
+    """探针用：显示该窗口进程的门控字节当前值（只读）。"""
+    pid = _pid_of_window(hwnd)
+    if not pid:
+        return "取不到微信进程号"
+    mod = _weixin_dll_module(pid)
+    if not mod:
+        return "找不到 Weixin.dll"
+    base, dll_path = mod
+    ent = _gate_cache_read().get(_gate_identity(dll_path), {})
+    rva = None
+    if isinstance(ent, dict):
+        if isinstance(ent.get("verified"), int):
+            rva = int(ent["verified"])
+        elif isinstance(ent.get("candidates"), list) and ent["candidates"]:
+            rva = int(ent["candidates"][0])
+    if rva is None:
+        return "尚未扫描（检测微信 / --fix 时会自动定位并热激活）"
+    h = _k32().OpenProcess(_PROCESS_VM_READ | _PROCESS_QUERY_INFORMATION, False, pid)
+    if not h:
+        return f"Weixin.dll+0x{rva:x}（打不开微信进程，读不到字节）"
+    try:
+        v = _read_proc_byte(h, base + rva)
+    finally:
+        _k32().CloseHandle(h)
+    if v is None:
+        return f"Weixin.dll+0x{rva:x}（读失败）"
+    return f"Weixin.dll+0x{rva:x} = {v}（1=控件树已开，0=空壳树）"
 
 
 # ================================================================ UIA 会话
@@ -913,9 +1306,9 @@ def _op_send(u: _U, cfg, text: str) -> dict:
 
 def _tree_closed_detail() -> str:
     if marker_get() == 1:
-        return ("微信 4.x 的控件树还没打开：读屏标记已写好，请把微信完全退出（托盘图标右键 → 退出微信）"
-                "再重新打开，之后就能监听")
-    return ("微信 4.x 默认不向系统暴露控件树：需要写入读屏标记，再把微信完全退出重新打开一次"
+        return ("微信 4.x 的控件树还没打开：自动热激活（写门控字节）没成功；读屏标记已写好，"
+                "请把微信完全退出（托盘图标右键 → 退出微信）再重新打开，之后就能监听")
+    return ("微信 4.x 的控件树还没打开：会自动尝试热激活；若仍不行，再写入读屏标记并把微信完全退出重新打开一次"
             "（设置 → 微信文件传输助手点「检测微信」，或运行 python -m app.wechat --fix）")
 
 
@@ -930,6 +1323,7 @@ def _op_scan(u: _U) -> dict:
         return {"state": "hidden", "detail": "微信收在托盘里，点开微信主窗口后才会监听", "msgs": []}
     saw_login = False
     saw_shell = False
+    saw_shell_hwnd = 0
     main = None
     for w in vis:
         try:
@@ -945,11 +1339,17 @@ def _op_scan(u: _U) -> dict:
             break
         if _is_shell_tree(nodes):
             saw_shell = True
+            saw_shell_hwnd = w["hwnd"]
+        elif main is None and any(n.aid == "chat_input_field" for n in nodes):
+            # 已登录的主窗口，只是当前不在「文件传输助手」会话：先记下，后面由 _ensure_open
+            # 自动切过去（搜索框搜出来再点开）
+            main = (w, nodes)
     if main is None:
         if saw_login:
             return {"state": "logged_out", "detail": "微信还没登录（或已在其他设备下线）", "msgs": []}
         if saw_shell:
-            return {"state": "tree_closed", "detail": _tree_closed_detail(), "msgs": []}
+            return {"state": "tree_closed", "detail": _tree_closed_detail(), "msgs": [],
+                    "hwnd": saw_shell_hwnd}
         return {"state": "not_found", "detail": "微信窗口里没找到「文件传输助手」会话", "msgs": []}
     w, nodes = main
     rect = w["rect"]
@@ -987,10 +1387,18 @@ def state_label(state: str) -> str:
 def diagnose(cfg=None) -> dict:
     try:
         res = _call(_op_scan)
-        # 空壳树（微信 4.x 没读到讲述人运行标记）：顺手把标记写好，并告诉用户要重启微信一次
+        # 空壳树（微信 4.x 的 Qt 无障碍门控字节是 0）：先把运行中微信进程的这 1 个字节
+        # 热写成 1，控件树当场物化、不用重启微信；成功后立刻重扫一次。
         if res.get("state") == "tree_closed":
-            if ensure_marker(cfg):
-                res = dict(res, detail=_tree_closed_detail())
+            try:
+                if hot_activate_gate(cfg, res.get("hwnd")):
+                    res = _call(_op_scan)
+            except Exception:  # noqa: BLE001
+                log.exception("热激活控件树失败")
+            if res.get("state") == "tree_closed":
+                # 热激活没成：兜底写讲述人运行标记，并告诉用户要重启微信一次
+                if ensure_marker(cfg):
+                    res = dict(res, detail=_tree_closed_detail())
         return res
     except Exception as e:  # noqa: BLE001
         log.exception("微信检测失败")
@@ -1180,7 +1588,7 @@ class Watcher(threading.Thread):
 def _op_probe(u: _U, dump: int = 0) -> str:
     lines: list[str] = []
     mv = marker_get()
-    lines.append(f"讲述人运行标记 RunningState={mv!r}（1 = 微信启动时会暴露控件树；改完要重启微信才生效）")
+    lines.append(f"讲述人运行标记 RunningState={mv!r}（兜底用；真正门控见下方「Qt 无障碍门控字节」）")
     wins = _all_wechat_windows()
     lines.append(f"微信窗口 {len(wins)} 个：")
     for w in wins:
@@ -1202,6 +1610,7 @@ def _op_probe(u: _U, dump: int = 0) -> str:
                 break
         lines.append(f"  控件 {len(nodes)} 个；空壳树={_is_shell_tree(nodes)}；登录窗={_looks_logged_out(nodes)}；"
                      f"含文件传输助手={any(TARGET in n.name for n in nodes)}；chat_input_field={inp_desc}")
+        lines.append(f"  Qt 无障碍门控字节：{_gate_status(w['hwnd'])}")
         view = _parse_chat(nodes, w["rect"])
         lines.append(f"  解析：opened={view.opened} 当前会话={view.chat_title!r} chat_left={view.chat_left} "
                      f"header_bottom={view.header_bottom} input_top={view.input_top} msgs={len(view.msgs)} "
@@ -1227,18 +1636,29 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--dump", type=int, default=0, help="配合 --probe：列出前 N 个控件")
     ap.add_argument("--send", default="", help="发一条测试消息到文件传输助手")
     ap.add_argument("--fix", action="store_true",
-                    help="写入讲述人运行标记（微信 4.x 需完全退出再打开一次，控件树才会暴露）")
+                    help="打开微信控件树：热写 Weixin.dll 无障碍门控字节（当场生效）；不行再写讲述人运行标记并提示重启微信")
     args = ap.parse_args(argv)
     from .config import Config
 
     cfg = Config()
     if args.fix:
+        ok_gate = False
+        try:
+            ok_gate = hot_activate_gate(cfg, force=True)
+        except Exception:  # noqa: BLE001
+            log.exception("热激活控件树失败")
+        if ok_gate:
+            print("已热激活控件树：把 Weixin.dll 里 Qt 无障碍门控字节写为 1，当场生效、不用重启微信。")
+            res = diagnose(cfg)
+            print(f"当前状态：{state_label(res.get('state'))} —— {res.get('detail', '')}")
+            return 0
         before = marker_get()
         ok = marker_set(1)
         after = marker_get()
-        print(f"讲述人运行标记 RunningState：{before} → {after}")
+        print("热激活控件树没成功（微信未运行/未登录/没开主窗口，或该版本找不到门控字节）。")
+        print(f"已写入兜底的讲述人运行标记 RunningState：{before} → {after}")
         if ok and after == 1:
-            print("已写好。请把微信完全退出（托盘图标右键 → 退出微信；任务管理器里确认没有 Weixin.exe 残留）"
+            print("请把微信完全退出（托盘图标右键 → 退出微信；任务管理器里确认没有 Weixin.exe 残留）"
                   "再重新打开并进入微信，之后运行 python -m app.wechat 应显示「正在监听」。")
         else:
             print('写入失败：可手动执行  reg add "HKCU\\Software\\Microsoft\\Narrator\\NoRoam" '
