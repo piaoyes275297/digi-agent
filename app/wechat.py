@@ -645,11 +645,18 @@ def _is_shell_tree(nodes: list[Node]) -> bool:
 
 
 def _cast_pattern(el, pid, iface):
+    """取元素支持的 UIA 模式（Value / Invoke / SelectionItem / Legacy），拿不到返回 None。
+
+    必须用 QueryInterface 拿接口（会 AddRef，得到独立的 COM 引用）。
+    不能用 ctypes.cast：cast 出来的指针不 AddRef，和 GetCurrentPattern 返回的包装对象
+    指向同一个 COM 对象，两个 Python 包装各 Release 一次 → 重复释放 → 堆损坏
+    （0xc0000374）或访问冲突（0xc0000005），整个程序直接闪退。
+    """
     try:
         p = el.GetCurrentPattern(pid)
         if not p:
             return None
-        return ctypes.cast(p, ctypes.POINTER(iface))
+        return p.QueryInterface(iface)
     except Exception:
         return None
 
@@ -705,6 +712,8 @@ _CLOCK_RE = re.compile(
 _SYS_RE = re.compile(
     r"^(以下为新消息.*|查看更多消息|没有更多消息|消息已发出，但被对方拒收了|对方正在输入.*|"
     r".*撤回了一条消息.*|.*拍了拍.*|.*重新编辑.*)$")
+# 聊天输入区的「发送」按钮：名字就是 发送（可能带括号快捷键）；「发送表情」「发送文件」不算
+_SEND_BTN_RE = re.compile(r"^发送(?:\s*[（(][^()（）]*[)）])?$")
 
 
 def _looks_logged_out(nodes: list[Node]) -> bool:
@@ -788,15 +797,19 @@ def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
     # 给 _op_scan 的 detail 用：输入框 Name 可以直接看出当前停在哪个会话
     chat_title = inp_name if has_field and inp_name else (TARGET if titles else "")
 
-    # 消息文本：聊天区里、标题之下、输入框之上的文本控件
+    # 消息内容：聊天区里、标题之下、输入框之上的消息气泡。
+    # 微信 4.x 物化后的控件树里，文字消息是 ListItem（cls=mmui::ChatTextItemView），
+    # 图片/文件卡片是 mmui::ChatBubbleItemView，气泡的 Name 就是消息文字（多行用换行拼）。
+    # 时间分隔条是 mmui::ChatItemView（Name 是 00:51 / 11:29 这类），不算消息。
+    # 没有气泡节点时退回按 XTextView 文本控件收集（兼容别的微信版本）。
+    bubbles = [n for n in nodes
+               if n.name and ("ChatTextItemView" in (n.cls or "") or "ChatBubbleItemView" in (n.cls or ""))]
+    cands = bubbles or [n for n in nodes
+                        if n.name and (n.ctype == C_TEXT or "XTextView" in (n.cls or ""))]
     msgs: list[Msg] = []
     seen: set[tuple[int, int, str]] = set()
-    for n in nodes:
-        if not n.name:
-            continue
-        if n.ctype != C_TEXT and "XTextView" not in n.cls:
-            continue
-        if n.left < chat_left - 2 or n.top < header_bottom - 2 or n.bottom > input_top + 4:
+    for n in cands:
+        if n.left < chat_left - 16 or n.top < header_bottom - 4 or n.bottom > input_top + 6:
             continue
         if n.w < 4 or n.h < 6:
             continue
@@ -814,7 +827,9 @@ def _parse_chat(nodes: list[Node], rect: tuple[int, int, int, int]) -> View:
         if n.left < chat_left - 8 or n.top < input_top - 24:
             continue
         nm = (n.name or "").strip()
-        if not nm.startswith("发送"):
+        # 只认「发送」按钮本身（名字就是 发送 / 发送(Alt+S) 这类）；
+        # 「发送表情(Alt+E)」「发送文件」是旁边另一个按钮，点错了消息发不出去。
+        if not _SEND_BTN_RE.match(nm):
             continue
         if n.ctype == C_BUTTON or "button" in n.cls.lower():
             if send_node is None or n.area < send_node.area:
@@ -1162,9 +1177,9 @@ def _clipboard_send(u: _U, hwnd: int, rect: tuple[int, int, int, int], view: Vie
         _key_combo(VK_CONTROL, VK_A)
         time.sleep(0.06)
         _key_combo(VK_CONTROL, VK_V)
-        time.sleep(0.25)
+        time.sleep(0.45)
         _press_enter()
-        time.sleep(0.3)
+        time.sleep(0.35)
         return True
     finally:
         try:
@@ -1194,19 +1209,31 @@ def _send_chunk(u: _U, hwnd: int, rect: tuple[int, int, int, int], chunk: str) -
             return False, f"读不到微信窗口：{e}"
         view = _parse_chat(nodes, rect)
 
-    # 路线一：UIA 直接写输入框 + Invoke 发送按钮（不抢焦点、不动剪贴板）
+    # 路线一：UIA 写输入框 + 后台点「发送」按钮（不抢焦点、不动剪贴板）
+    # 注意：Qt 按钮的 UIA Invoke 点了没反应（实测 4.2.1.57），所以用 PostMessage 后台点击发送按钮；
+    # Invoke 留作兜底。发不出去就把输入框清干净，别把没发出去的字留在框里。
     if view.input is not None and view.send is not None:
         try:
             vp = _cast_pattern(view.input.el, u.U.UIA_ValuePatternId, u.U.IUIAutomationValuePattern)
             if vp is not None:
                 vp.SetValue(chunk)
-                time.sleep(0.18)
+                time.sleep(0.22)
+                _post_click(hwnd, view.send.cx, view.send.cy)
+                time.sleep(0.75)
+                if _verify_sent(u, hwnd, rect, chunk):
+                    return True, "uia"
                 ip = _cast_pattern(view.send.el, u.U.UIA_InvokePatternId, u.U.IUIAutomationInvokePattern)
                 if ip is not None:
                     ip.Invoke()
-                    time.sleep(0.45)
+                    time.sleep(0.6)
                     if _verify_sent(u, hwnd, rect, chunk):
                         return True, "uia"
+                # 还没发出去：把框里残留的这段字清掉，免得后续兜底路线重复发送
+                try:
+                    if vp.CurrentValue.strip() == chunk.strip():
+                        vp.SetValue("")
+                except Exception:
+                    pass
         except Exception as e:  # noqa: BLE001
             log.debug("UIA 发送路径失败: %s", e)
 
