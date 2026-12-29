@@ -158,6 +158,28 @@ SCHEMA: list[dict] = [
         {"paths": {"type": "array", "items": {"type": "string"}, "description": "要发送的文件绝对路径列表"},
          "path": {"type": "string", "description": "单个文件路径（只发一个文件时用）"}},
         []),
+    # ---------------- 定时任务 ----------------
+    _fn("add_schedule", "创建定时任务：到点自动让数字员工执行 prompt（到点后的指令），并把结果（含生成的结果文件）发到微信文件传输助手"
+                        "（deliver=wechat，默认；同时在界面里显示并播报）或只在界面里办（deliver=local）。"
+                        "用户说「每天/每个工作日/每周几/每月几号/某月某日 几点 做什么」「定时……」「到点提醒我……」时用。"
+                        "一次只建一个任务；用户一句话里说了多件事就分多次调用。",
+        {"name": {"type": "string", "description": "任务名称（简短，如 每日工作简报、开会提醒）；可空，会自动从 prompt 里取"},
+         "prompt": {"type": "string", "description": "到点要执行的事，写成给数字员工的指令，如「生成今日工作简报」「提醒我开会」"},
+         "repeat": {"type": "string", "description": "频率：daily 每天 / weekdays 每个工作日（周一到周五）/ weekly 每周 / monthly 每月 / once 仅一次（指定日期）",
+                    "enum": ["daily", "weekdays", "weekly", "monthly", "once"]},
+         "time": {"type": "string", "description": "时间，24 小时制 HH:MM，如 08:00、17:30、20:30"},
+         "weekday": {"type": "integer", "description": "repeat=weekly 时必填：周几，1=周一、2=周二 … 7=周日"},
+         "day": {"type": "integer", "description": "repeat=monthly 时必填：每月几号 1-31"},
+         "date": {"type": "string", "description": "repeat=once 时必填：日期 YYYY-MM-DD（如 2026-12-31）"},
+         "deliver": {"type": "string", "description": "结果送到哪：wechat 发到微信文件传输助手（默认）/ local 只在界面里显示和播报",
+                     "enum": ["wechat", "local"]}},
+        ["prompt", "repeat", "time"]),
+    _fn("list_schedules", "查看所有定时任务：编号、开关、频率时间、做什么、结果发到哪、下次执行时间、上次执行结果。", {}),
+    _fn("remove_schedule", "删除定时任务（传编号或名称/关键词）。",
+        {"ident": {"type": "string", "description": "任务编号（如 1 或 #1）或名称/关键词"}}, ["ident"]),
+    _fn("set_schedule_enabled", "启用或停用定时任务（传编号或名称/关键词）；停用不删除，随时可再开启。",
+        {"ident": {"type": "string", "description": "任务编号（如 1）或名称/关键词"},
+         "enabled": {"type": "boolean", "description": "true 启用，false 停用"}}, ["ident", "enabled"]),
     _fn("wechat_status", "查看微信「文件传输助手」唤醒词监听的状态：监听开没开、微信是否登录、当前会话是否打开、最近收到的指令。", {}),
     _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
         {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
@@ -598,6 +620,36 @@ class Tools:
             except Exception:
                 pass
         return "\n".join(lines)
+
+    # ---------------- 定时任务 ----------------
+
+    def _t_add_schedule(self, prompt: str = "", repeat: str = "daily", time: str = "08:00",
+                        name: str = "", weekday=None, day=None, date: str = "",
+                        deliver: str = "wechat") -> str:
+        from . import scheduler
+        ok, msg, task = scheduler.add_task(name=name, prompt=prompt, repeat=repeat, time=time,
+                                           weekday=weekday, day=day, date=date, deliver=deliver)
+        if not ok or task is None:
+            return msg
+        nr = scheduler.next_run(task)
+        when = f"，下次 {nr:%Y-%m-%d %H:%M}" if nr else ""
+        to = "办完把文字结果和结果文件发到微信文件传输助手" if task.get("deliver") == "wechat" else "只在界面里显示并播报"
+        return (f"已创建定时任务 #{task['id']}「{task['name']}」：{scheduler.describe(task)}，{to}{when}。"
+                "到点程序会自动执行，不用再设闹钟。")
+
+    def _t_list_schedules(self) -> str:
+        from . import scheduler
+        return scheduler.list_text()
+
+    def _t_remove_schedule(self, ident: str = "") -> str:
+        from . import scheduler
+        _ok, msg = scheduler.remove_task(ident)
+        return msg
+
+    def _t_set_schedule_enabled(self, ident: str = "", enabled: bool = True) -> str:
+        from . import scheduler
+        _ok, msg = scheduler.set_enabled(ident, bool(enabled))
+        return msg
 
     def set_wechat_watch(self, enabled: bool) -> str:
         """开关微信监听（离线口令 / 设置页共用）：写配置并唤醒监听线程立即生效。"""

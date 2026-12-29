@@ -310,6 +310,36 @@ class Brain:
             if body:
                 return self.tools.dispatch("wechat_send", {"text": body})
 
+        # 定时任务：查看 / 取消（停用）/ 删除 / 新建
+        _sched_kw = re.search(r"(定时任务|计划任务|定时提醒|提醒|闹钟|定时)", t)
+        if _sched_kw and "待办" not in t and re.search(r"(有哪些|有什么|列表|清单|列出|查看|看看|查一下|我的|详情|状态)", t) \
+                and not re.search(r"(取消|停用|关闭|删|移除|新建|创建|添加|设置|设个|加个|开启|启用|打开)", t) \
+                and not re.search(r"(提醒我|到点)", t):
+            return self.tools.dispatch("list_schedules", {})
+        if _sched_kw and re.search(r"(删掉|删除|移除|不要了|取消|停用|停掉|停止|关闭|关掉|暂停|开启|启用|打开|恢复)", t):
+            from . import scheduler as _sch
+            _tasks = _sch.load()
+            _ident = _sch.ident_in_text(t, _tasks)
+            if not _ident:
+                m_id = re.search(r"(\d+)\s*[号个条]?", t)
+                if m_id and re.search(r"(?:#|第|编号|任务)\s*\d+", t):
+                    _ident = m_id.group(1)
+            if not _ident:
+                return "要" + ("删除" if re.search(r"(删|移除|不要)", t) else "停用") + "哪个定时任务？说编号或名字都行，比如「取消定时任务 #1」；先说「有哪些定时任务」也能看清单。"
+            if re.search(r"(删掉|删除|移除|不要了)", t):
+                return self.tools.dispatch("remove_schedule", {"ident": _ident})
+            _on = bool(re.search(r"(开启|启用|打开|恢复)", t)) and not re.search(r"(取消|停用|停掉|停止|关闭|关掉|暂停|删)", t)
+            return self.tools.dispatch("set_schedule_enabled", {"ident": _ident, "enabled": _on})
+        _sched_hint = re.search(r"(定时|每天|每日|每周|每星期|每月|每个工作日|工作日|闹钟)", t) and re.search(r"\d{1,2}\s*(?:[:：]|点|时)", t)
+        _sched_hint2 = (re.search(r"(提醒我|到点)", t)
+                        and re.search(r"(今天|明天|后天|大后天|(?:20\d{2}[-/年.])?\d{1,2}[-/月.]\d{1,2}[日号]?)\s*(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚间)?\s*\d{1,2}\s*(?:[:：]|点|时)", t))
+        if _sched_hint or _sched_hint2:
+            from . import scheduler as _sch
+            _spec, _err = _sch.parse_natural(t)
+            if _spec:
+                return self.tools.dispatch("add_schedule", _spec)
+            return _err or "没看懂这条定时任务，换个说法试试，比如：每天 8:00 生成今日工作简报。"
+
         # 音乐：带播放模式的点歌 / 切换播放模式
         m_mp = re.search(
             r"^(?:帮我|给我|请)?(?P<mode>单曲循环|循环播放|循环放|连续播放|连续放|连播|顺序播放|一直放(?:音乐|歌)?|只放一首|播完就停)"

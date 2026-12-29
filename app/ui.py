@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-from . import persona, skills as skills_mod, updater as updater_mod, wechat as wechat_mod, winapi
+from . import persona, scheduler as scheduler_mod, skills as skills_mod, updater as updater_mod, wechat as wechat_mod, winapi
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 from .orb import BrainOrb
 from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
@@ -332,6 +332,8 @@ class AgentApp:
         self.wx = None
         self._wx_reply_pending = False
         self._wx_pending: list[str] = []
+        self._wx_reply_prefix = ""
+        self._sched_pending: list[dict] = []
         self._settings_wx_cb = None
         self.awake_stop = threading.Event()
         self._awake_var = tk.IntVar(value=1 if config.get("awakening.every_time", False) else 0)
@@ -389,6 +391,7 @@ class AgentApp:
         self._update_checking = False
         self._restart_pending = False
         self._start_wechat_watch()
+        self.root.after(6000, self._tick_schedule)
         if self.cfg.get("update.enabled", True):
             self.root.after(3000, lambda: self._start_update_check(auto=True))
 
@@ -1159,6 +1162,7 @@ class AgentApp:
         self.chat.add("user", f"【微信】{cmd}")
         self.busy = True
         self._wx_reply_pending = True
+        self._wx_reply_prefix = ""
         self.set_state("thinking")
         self.set_status("处理微信指令…", VIOLET)
         self.chat.set_typing(True)
@@ -1197,6 +1201,118 @@ class AgentApp:
             self.q.put(("reply", out, offline, outs))
 
         threading.Thread(target=work, name="brain-wx", daemon=True).start()
+
+    # ------------------------------------------------------------ 定时任务
+
+    def _tick_schedule(self) -> None:
+        """每 10 秒扫一遍 data/schedules.json：到点的任务写回 last_run 后投给界面线程执行。"""
+        try:
+            due = scheduler_mod.claim_due()
+        except Exception:  # noqa: BLE001
+            due = []
+        for task in due:
+            self.q.put(("schedule_due", task))
+        try:
+            self.root.after(10000, self._tick_schedule)
+        except Exception:
+            pass
+
+    def _run_next_pending(self) -> None:
+        if self.busy:
+            return
+        if self._wx_pending:
+            nxt = self._wx_pending.pop(0)
+            self.root.after(300, lambda c=nxt: None if self.busy else self._run_wechat_command(c))
+        elif self._sched_pending:
+            nxt = self._sched_pending.pop(0)
+            self.root.after(300, lambda t=nxt: None if self.busy else self._handle_schedule_task(t))
+
+    def _handle_schedule_task(self, task: dict) -> None:
+        task = dict(task or {})
+        name = task.get("name") or "定时任务"
+        if self.busy:
+            if len(self._sched_pending) < 10:
+                self._sched_pending.append(task)
+            self.chat.add_note(f"定时任务「{name}」到点了，手头忙完就办。")
+            self.set_status("定时任务排队中", VIOLET)
+            return
+        self._run_scheduled_task(task)
+
+    def _run_scheduled_task(self, task: dict) -> None:
+        prompt = (task.get("prompt") or "").strip()
+        if not prompt:
+            return
+        name = task.get("name") or "定时任务"
+        deliver = "wechat" if str(task.get("deliver") or "wechat").lower() in ("wechat", "微信", "wx") else "local"
+        self.awake_stop.set()
+        self.chat.add("user", f"【定时·{name}】{prompt}")
+        self.busy = True
+        self._wx_reply_pending = deliver == "wechat"
+        self._wx_reply_prefix = f"【定时·{name}】" if deliver == "wechat" else ""
+        self.set_state("thinking")
+        self.set_status(f"定时任务：{name[:14]}", VIOLET)
+        self.chat.set_typing(True)
+        try:
+            self.brain.tools.wechat_sent_files = []   # 新一轮：重新记录本轮已通过工具发过微信的文件
+        except Exception:
+            pass
+        try:
+            from .logs import data_dir
+            out_dir = str(data_dir() / "outputs")
+        except Exception:
+            out_dir = ""
+        out_before = wechat_mod.snapshot_dir(out_dir, wechat_mod.WX_SEND_EXT) if out_dir else {}
+
+        def work() -> None:
+            m_rem = re.match(r"^提醒我?[：:，,\s]*(.+)$", prompt)
+            if m_rem and m_rem.group(1).strip():
+                # 提醒类任务：不绕大脑，到点直接提醒（简洁、不被大模型改写）
+                out, offline = f"到点了，提醒你：{m_rem.group(1).strip()}", False
+            else:
+                try:
+                    out = self.brain.reply(prompt)
+                    offline = self.brain.last_offline and self.cfg.has_llm
+                except Exception as e:  # noqa: BLE001
+                    out, offline = f"出了点状况：{e}", False
+            try:
+                outs = self.brain.tools.pop_outputs()
+            except Exception:
+                outs = []
+            if out_dir:
+                seen = {os.path.normcase(os.path.abspath(str(c.get("path") or ""))) for c in outs}
+                for p in wechat_mod.new_files_since(out_dir, out_before, wechat_mod.WX_SEND_EXT):
+                    if os.path.normcase(p) not in seen:
+                        seen.add(os.path.normcase(p))
+                        outs.append({"kind": "file", "title": os.path.basename(p), "path": p,
+                                     "sub": "生成文件"})
+            self.q.put(("reply", out, offline, outs, {"schedule": task}))
+
+        threading.Thread(target=work, name="brain-sched", daemon=True).start()
+
+    def _after_scheduled_task(self, task: dict, text: str) -> None:
+        name = task.get("name") or "定时任务"
+        tid = task.get("id")
+        try:
+            scheduler_mod.mark_result(tid, "已执行：" + " ".join(str(text or "").split())[:40])
+        except Exception:
+            pass
+        cur = None
+        try:
+            for t in scheduler_mod.load():
+                if t.get("id") == tid:
+                    cur = t
+                    break
+        except Exception:
+            cur = None
+        try:
+            if cur is not None and not cur.get("enabled", True):
+                self.chat.add_note(f"定时任务「{name}」已完成（一次性任务已自动关闭）。")
+            else:
+                nr = scheduler_mod.next_run(cur or task)
+                tip = f"，下次 {nr:%Y-%m-%d %H:%M}" if nr else ""
+                self.chat.add_note(f"定时任务「{name}」已执行{tip}。")
+        except Exception:
+            pass
 
     def quit(self) -> None:
         try:
@@ -1265,8 +1381,10 @@ class AgentApp:
             self._safe_say(text)
             if self._wx_reply_pending:
                 self._wx_reply_pending = False
-                self._wx_send_async(text)
-                # 微信指令办完：本轮生成的 Word / Excel / PPT / PDF / 压缩包等结果文件也发回文件传输助手
+                prefix = self._wx_reply_prefix or ""
+                self._wx_reply_prefix = ""
+                self._wx_send_async(prefix + text)
+                # 微信指令 / 定时任务办完：本轮生成的 Word / Excel / PPT / PDF / 压缩包等结果文件也发回文件传输助手
                 files = self._wx_output_files(outs)
                 if files:
                     try:
@@ -1274,15 +1392,19 @@ class AgentApp:
                     except Exception:
                         pass
                     self._wx_send_files_async(files)
+            else:
+                self._wx_reply_prefix = ""
+            meta = item[4] if len(item) > 4 and isinstance(item[4], dict) else {}
+            if meta.get("schedule"):
+                self._after_scheduled_task(meta["schedule"], text)
             if getattr(getattr(self.brain, "tools", None), "restart_requested", False):
                 try:
                     self.brain.tools.restart_requested = False
                 except Exception:
                     pass
                 self._schedule_restart("新版本已就绪，马上重启更新，稍等几秒…", delay=2.5)
-            elif self._wx_pending and not self.busy:
-                nxt = self._wx_pending.pop(0)
-                self.root.after(300, lambda c=nxt: None if self.busy else self._run_wechat_command(c))
+            elif self._wx_pending or self._sched_pending:
+                self._run_next_pending()
         elif kind == "tool":
             name, args = item[1], item[2]
             label = self._tool_label(name, args)
@@ -1314,6 +1436,8 @@ class AgentApp:
                     pass
         elif kind == "wechat_cmd":
             self._handle_wechat_command(item[1] if len(item) > 1 else "")
+        elif kind == "schedule_due":
+            self._handle_schedule_task(item[1] if len(item) > 1 and isinstance(item[1], dict) else {})
         elif kind == "wechat_test":
             cb = getattr(self, "_settings_wx_cb", None)
             self._settings_wx_cb = None
@@ -1381,6 +1505,10 @@ class AgentApp:
             "list_todos": lambda a: "查看待办清单",
             "complete_todo": lambda a: f"完成待办 · {a.get('ident', '')}",
             "work_brief": lambda a: "生成今日工作简报",
+            "add_schedule": lambda a: f"设置定时任务 · {str(a.get('name') or a.get('prompt', ''))[:16]}",
+            "list_schedules": lambda a: "查看定时任务",
+            "remove_schedule": lambda a: f"删除定时任务 · {str(a.get('ident', ''))[:12]}",
+            "set_schedule_enabled": lambda a: f"{'启用' if a.get('enabled', True) else '停用'}定时任务 · {str(a.get('ident', ''))[:12]}",
             "list_skills": lambda a: "查看技能清单",
             "read_skill": lambda a: f"读取技能 · {str(a.get('name', ''))[:18]}",
             "read_skill_file": lambda a: f"读取技能文件 · {str(a.get('path', ''))[-22:]}",
@@ -1876,6 +2004,177 @@ class AgentApp:
 
         self._settings_wx_cb = None
         wx_btn.configure(command=test_wechat)
+
+        section("定时任务")
+        tk.Label(body, text="到点自动办事：办完在界面里说一遍，结果（含生成的 Word / 压缩包等文件）发到微信文件传输助手；"
+                            "也可以直接对她说「每天 8:00 生成今日工作简报」「每周一 9:00 总结上周工作」「明天下午3点提醒我开会」。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18)
+        sched_box = tk.Frame(body, bg=BG)
+        sched_box.pack(fill="x", padx=18, pady=(4, 2))
+
+        def remove_sched(sid, sname: str) -> None:
+            if not messagebox.askyesno("删除定时任务", f"确定删除定时任务「{sname}」吗？", parent=win):
+                return
+            try:
+                scheduler_mod.remove_task(str(sid))
+            except Exception as e:  # noqa: BLE001
+                messagebox.showwarning("删除失败", str(e), parent=win)
+                return
+            render_schedules()
+
+        def _toggle_sched(sid, var) -> None:
+            try:
+                scheduler_mod.set_enabled(str(sid), bool(var.get()))
+            except Exception:
+                pass
+
+        def render_schedules() -> None:
+            for w in sched_box.winfo_children():
+                w.destroy()
+            try:
+                items = scheduler_mod.load()
+            except Exception:
+                items = []
+            if not items:
+                tk.Label(sched_box, text="（还没有定时任务）", bg=BG, fg=DIM,
+                         font=self.font_small).pack(anchor="w")
+            for st in items:
+                row = tk.Frame(sched_box, bg=BG)
+                row.pack(fill="x", pady=1)
+                on = bool(st.get("enabled", True))
+                var = tk.BooleanVar(value=on)
+                tk.Checkbutton(row, variable=var, command=lambda tid=st.get("id"), v=var: _toggle_sched(tid, v),
+                               bg=BG, activebackground=BG, selectcolor=PANEL2, highlightthickness=0, bd=0,
+                               cursor="hand2").pack(side="left")
+                tk.Label(row, text=str(st.get("name") or "定时任务"), bg=BG, fg=TEXT if on else DIM,
+                         font=self.font_small).pack(side="left")
+                tk.Label(row, text=f" · {scheduler_mod.describe(st)} › {str(st.get('prompt', ''))[:14]}",
+                         bg=BG, fg=CYAN if on else DIM, font=self.font_small).pack(side="left")
+                tk.Button(row, text="删除", command=lambda tid=st.get("id"), nm=st.get("name", ""): remove_sched(tid, nm),
+                          bg=BG, fg=WARN, relief="flat", activebackground=PANEL2, activeforeground=WARN,
+                          font=self.font_small, cursor="hand2", bd=0, highlightthickness=0,
+                          padx=4).pack(side="right")
+            body.after_idle(_body_fit)
+
+        def open_sched_dialog() -> None:
+            dlg = tk.Toplevel(win)
+            dlg.title("新建定时任务")
+            dlg.configure(bg=BG)
+            dlg.transient(win)
+            dlg.grab_set()
+            tk.Label(dlg, text="新建定时任务", bg=BG, fg=TEXT, font=self.font_title).pack(anchor="w", padx=16, pady=(12, 6))
+
+            def dfield(label):
+                tk.Label(dlg, text=label, bg=BG, fg=MUTED, font=self.font_small).pack(anchor="w", padx=16)
+                e = tk.Entry(dlg, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                             highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP)
+                e.pack(fill="x", padx=16, ipady=3, pady=(0, 4))
+                return e
+
+            name_e2 = dfield("任务名称（可空，自动从要做的事里取）")
+            prompt_e = dfield("要做什么（到点时交给数字员工执行，如：生成今日工作简报）")
+
+            freq_row = tk.Frame(dlg, bg=BG)
+            freq_row.pack(fill="x", padx=16, pady=(2, 4))
+            tk.Label(freq_row, text="频率", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            freq_labels = ["每天", "每个工作日（周一到周五）", "每周", "每月", "仅一次（指定日期）"]
+            freq_keys = ["daily", "weekdays", "weekly", "monthly", "once"]
+            fbox = ttk.Combobox(freq_row, values=freq_labels, state="readonly")
+            fbox.current(0)
+            fbox.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+            time_row = tk.Frame(dlg, bg=BG)
+            time_row.pack(fill="x", padx=16, pady=(0, 4))
+            tk.Label(time_row, text="时间", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            time_e = tk.Entry(time_row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                              highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP, width=8)
+            time_e.insert(0, "08:00")
+            time_e.pack(side="left", padx=(6, 4))
+            tk.Label(time_row, text="24 小时制，如 08:00、17:30", bg=BG, fg=DIM, font=self.font_small).pack(side="left")
+
+            wd_row = tk.Frame(dlg, bg=BG)
+            tk.Label(wd_row, text="周几", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            wd_box = ttk.Combobox(wd_row, values=[f"周{c}" for c in scheduler_mod.WD_CN], state="readonly", width=6)
+            wd_box.current(0)
+            wd_box.pack(side="left", padx=(6, 0))
+
+            day_row = tk.Frame(dlg, bg=BG)
+            tk.Label(day_row, text="几号", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            day_e = tk.Entry(day_row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                             highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP, width=6)
+            day_e.insert(0, "1")
+            day_e.pack(side="left", padx=(6, 4))
+            tk.Label(day_row, text="每月 1-31 号（小月按当月最后一天）", bg=BG, fg=DIM, font=self.font_small).pack(side="left")
+
+            date_row = tk.Frame(dlg, bg=BG)
+            tk.Label(date_row, text="日期", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            date_e = tk.Entry(date_row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN, font=self.font_body,
+                              highlightthickness=1, highlightbackground=LINE, highlightcolor=CYAN_DEEP, width=12)
+            date_e.insert(0, datetime.now().strftime("%Y-%m-%d"))
+            date_e.pack(side="left", padx=(6, 4))
+            tk.Label(date_row, text="如 2026-12-31（也可写 明天）", bg=BG, fg=DIM, font=self.font_small).pack(side="left")
+
+            def sync_rows(_e=None):
+                for r in (wd_row, day_row, date_row):
+                    r.pack_forget()
+                key = freq_keys[fbox.current()]
+                if key == "weekly":
+                    wd_row.pack(fill="x", padx=16, pady=(0, 4))
+                elif key == "monthly":
+                    day_row.pack(fill="x", padx=16, pady=(0, 4))
+                elif key == "once":
+                    date_row.pack(fill="x", padx=16, pady=(0, 4))
+
+            fbox.bind("<<ComboboxSelected>>", sync_rows)
+
+            to_row = tk.Frame(dlg, bg=BG)
+            to_row.pack(fill="x", padx=16, pady=(2, 4))
+            tk.Label(to_row, text="结果", bg=BG, fg=MUTED, font=self.font_small, width=5, anchor="w").pack(side="left")
+            to_box = ttk.Combobox(to_row, values=["发到微信文件传输助手（同时在界面显示）", "只在界面里显示和播报"],
+                                  state="readonly")
+            to_box.current(0)
+            to_box.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+            tip = tk.Label(dlg, text="", bg=BG, fg=WARN, font=self.font_small,
+                           wraplength=int(340 * self.scale), justify="left")
+            tip.pack(anchor="w", padx=16, pady=(0, 4))
+
+            def save_sched() -> None:
+                key = freq_keys[fbox.current()]
+                ok_, msg_, _task = scheduler_mod.add_task(
+                    name=name_e2.get().strip(), prompt=prompt_e.get().strip(), repeat=key,
+                    time=time_e.get().strip(),
+                    weekday=wd_box.current() + 1 if key == "weekly" else None,
+                    day=day_e.get().strip() if key == "monthly" else None,
+                    date=date_e.get().strip() if key == "once" else "",
+                    deliver="wechat" if to_box.current() == 0 else "local")
+                if not ok_ or _task is None:
+                    tip.configure(text=msg_)
+                    return
+                render_schedules()
+                dlg.destroy()
+
+            btm = tk.Frame(dlg, bg=BG)
+            btm.pack(fill="x", padx=16, pady=(4, 12))
+            tk.Button(btm, text="取消", command=dlg.destroy, bg=PANEL2, fg=MUTED, relief="flat",
+                      font=self.font_small, cursor="hand2", padx=10).pack(side="right")
+            tk.Button(btm, text="保存任务", command=save_sched, bg="#0f3346", fg=CYAN, relief="flat",
+                      font=self.font_body, cursor="hand2", padx=10).pack(side="right", padx=(0, 6))
+            sync_rows()
+            dlg.update_idletasks()
+            w_ = int(380 * self.scale)
+            h_ = min(dlg.winfo_reqheight(), int(560 * self.scale))
+            _, _, ww_, wh_ = winapi.work_area()
+            dlg.geometry(f"{w_}x{h_}+{max(0, (ww_ - w_) // 2)}+{max(0, (wh_ - h_) // 3)}")
+
+        sched_btn_row = tk.Frame(body, bg=BG)
+        sched_btn_row.pack(anchor="w", padx=18, pady=(2, 8))
+        tk.Button(sched_btn_row, text="新建定时任务…", command=open_sched_dialog, bg="#0f3346",
+                  fg=CYAN, relief="flat", font=self.font_small, cursor="hand2", padx=6).pack(side="left")
+        tk.Label(sched_btn_row, text="勾选 = 启用，取消勾选 = 停用（即时生效）", bg=BG, fg=DIM,
+                 font=self.font_small).pack(side="left", padx=(8, 0))
+        render_schedules()
 
         def save():
             org_v = org_e.get().strip() or DEFAULT_ORG

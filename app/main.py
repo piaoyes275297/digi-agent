@@ -144,6 +144,8 @@ def selftest() -> int:
     print("== 微信 ==", wechat.state_label(_ws.get("state")), "|", _ws.get("detail"),
           "| 监听", "开" if cfg.get("wechat.enabled", True) else "关",
           "| 唤醒词", "、".join(wechat.wake_words(cfg)))
+    from . import scheduler
+    print("== 定时任务 ==", len(scheduler.load()), "个 |", scheduler.list_text().splitlines()[0])
     print("== 资料库 ==", {k: st.get(k) for k in ("files", "docs_indexed", "chunks", "size_gb")})
     for q in ("2026年精品课获奖情况", "信息部职责分工", "正版化采购"):
         hits = kb.search(q, top_k=3)
