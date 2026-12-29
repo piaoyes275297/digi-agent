@@ -35,7 +35,7 @@
 
 ## 一分钟上手
 
-1. 准备 **Python 3.11**（需要带 `tkinter`；Windows 官方安装包默认包含）。
+1. 准备 **Python 3.11**（需要带 `tkinter`；Windows 官方安装包默认包含）。仓库里的 `python-3.11安装\` 文件夹已带官方安装包：一般电脑装 `python-3.11.9-amd64（64位）.exe`，老电脑装 `python-3.11.9（32位）.exe`，安装时勾选 **Add python.exe to PATH**。
 2. 双击 **`安装.bat`**：安装依赖，并为 `示例资料库` 建立索引。
 3. 双击 **`启动数字员工.vbs`**（无黑框，直接开窗口）。首次启动会有一段**觉醒**：报出资料库份数、台账与待办情况。
 4. 在底部输入框打字按 **Enter**，或点麦克风说话（`Ctrl+Space`）；也可以点快捷指令条：**今日简报 / 查资料 / 写材料 / 记台账 / 待办**。
@@ -332,6 +332,7 @@ version: 1.0.0
 ├── README.md
 ├── VERSION                   ← 版本号（与 app/version.py 同步）
 ├── 数字员工-授权与密钥配置图解.docx
+├── python-3.11安装/          ← Python 3.11.9 官方安装包（64 位 / 32 位）
 ├── app/
 │   ├── main.py              启动、装配、自检（--selftest）
 │   ├── config.py            data/config.json 配置与默认值
