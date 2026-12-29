@@ -88,6 +88,15 @@ DEFAULTS: dict[str, Any] = {
         "branch": "main",
         "mirror": "",          # 可选：GitHub 下载加速前缀，如 https://ghfast.top/
     },
+    "wechat": {
+        "enabled": True,       # 监听电脑端微信「文件传输助手」的唤醒词指令
+        "wake": "",            # 唤醒词，多个用 | 分隔；留空 = 名字重复两遍（如 小信小信）
+        "interval": 2.0,       # 轮询间隔（秒）
+        "ack": True,           # 收到指令先回一句「收到，正在处理」
+        "chunk": 1200,         # 回发长文本时每条最多字数
+        "max_reply": 4000,     # 回发内容总字数上限，超出截断并注明
+        "auto_marker": True,   # 发现微信控件树没打开时，自动写「讲述人运行标记」（需重启微信一次才生效）
+    },
 }
 
 

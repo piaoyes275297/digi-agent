@@ -148,6 +148,11 @@ SCHEMA: list[dict] = [
     _fn("check_update", "检查公开仓库里有没有新版本（返回当前版本、最新版本、更新说明）。"
                         "有新版本时会自动下载并暂存，重启后生效。用户问「有没有新版本 / 检查更新 / 现在是什么版本」时用。", {}),
     _fn("apply_update", "立即应用已经下载好的新版本并重启程序完成更新。用户说「立即更新 / 重启更新 / 升级到最新版」时用。", {}),
+    # ---------------- 微信文件传输助手 ----------------
+    _fn("wechat_send", "给电脑端微信的「文件传输助手」发一条消息（用户说发到微信 / 微信文件传输助手 / 给我微信发消息时用）。"
+                       "只能发纯文本；会通过界面自动化操作，微信需要已登录。",
+        {"text": {"type": "string", "description": "要发送的消息正文（纯文本）"}}, ["text"]),
+    _fn("wechat_status", "查看微信「文件传输助手」唤醒词监听的状态：监听开没开、微信是否登录、当前会话是否打开、最近收到的指令。", {}),
     _fn("summarize_table", "读取 Excel 表格（.xlsx/.xls）并给出概况：工作表、行列数、表头、前几行数据。用于名单、统计表、汇总表分析；扩展名写错的旧版 .xls 也能读。",
         {"path": {"type": "string", "description": "表格路径（绝对路径或资料库相对路径）"}}, ["path"]),
     _fn("edit_table", "填写/修改 Excel 表格的单元格并保存回原文件（自动先备份）。改之前先用 summarize_table 看清行列位置；"
@@ -538,6 +543,52 @@ class Tools:
             return f"新版本 v{res.get('latest')} 下载失败：{res.get('error', '网络原因')}，稍后再试。"
         self.restart_requested = True
         return f"新版本 v{res.get('latest')} 已下载安装好，正在重启更新，稍等一下我就回来。"
+
+    # ------------------------------------------------------------ 微信文件传输助手
+
+    def _t_wechat_send(self, text: str = "") -> str:
+        from . import wechat
+        text = (text or "").strip()
+        if not text:
+            return "没给要发的消息内容。"
+        return wechat.send_now(self.cfg, text[:4000])
+
+    def _t_wechat_status(self) -> str:
+        from . import wechat
+        res = wechat.diagnose(self.cfg)
+        on = bool(self.cfg.get("wechat.enabled", True))
+        wakes = "、".join(wechat.wake_words(self.cfg))
+        lines = [f"微信文件传输助手监听：{'已开启' if on else '已关闭'}（唤醒词：{wakes}）",
+                 f"当前状态：{wechat.state_label(res.get('state'))}——{res.get('detail', '')}"]
+        watcher = getattr(self, "wechat_watcher", None)
+        if watcher is not None:
+            try:
+                lines.append(f"后台线程：{watcher.status_line()}")
+                if watcher.last_command:
+                    lines.append(f"最近一条微信指令：{watcher.last_command[:60]}（累计 {watcher.seen_commands} 条）")
+                ls = watcher.last_send
+                if ls:
+                    lines.append(f"最近一次回发：{'成功' if ls.get('ok') else '失败'}（{ls.get('detail', '')}）")
+            except Exception:
+                pass
+        return "\n".join(lines)
+
+    def set_wechat_watch(self, enabled: bool) -> str:
+        """开关微信监听（离线口令 / 设置页共用）：写配置并唤醒监听线程立即生效。"""
+        self.cfg.set("wechat.enabled", bool(enabled))
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        watcher = getattr(self, "wechat_watcher", None)
+        if watcher is not None:
+            try:
+                watcher.poke()
+            except Exception:
+                pass
+        if enabled:
+            return "微信文件传输助手监听已开启。手机给「文件传输助手」发「唤醒词 + 指令」，我就办，办完把结果发回微信。"
+        return "微信文件传输助手监听已关闭，不再响应微信里的唤醒词指令。"
 
     # ------------------------------------------------------------ 表格读写
 

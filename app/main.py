@@ -139,6 +139,11 @@ def selftest() -> int:
     _us = updater.settings(cfg)
     print("== 版本 ==", updater.state_text(), "| 启动检查", "开" if _us["enabled"] else "关",
           "| 自动更新", "开" if _us["auto"] else "关", "| 仓库", _us["repo"])
+    from . import wechat
+    _ws = wechat.diagnose(cfg)
+    print("== 微信 ==", wechat.state_label(_ws.get("state")), "|", _ws.get("detail"),
+          "| 监听", "开" if cfg.get("wechat.enabled", True) else "关",
+          "| 唤醒词", "、".join(wechat.wake_words(cfg)))
     print("== 资料库 ==", {k: st.get(k) for k in ("files", "docs_indexed", "chunks", "size_gb")})
     for q in ("2026年精品课获奖情况", "信息部职责分工", "正版化采购"):
         hits = kb.search(q, top_k=3)

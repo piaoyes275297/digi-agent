@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
-from . import skills as skills_mod, updater as updater_mod, winapi
+from . import persona, skills as skills_mod, updater as updater_mod, wechat as wechat_mod, winapi
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 from .orb import BrainOrb
 from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
@@ -329,6 +329,10 @@ class AgentApp:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self.listening = False
+        self.wx = None
+        self._wx_reply_pending = False
+        self._wx_pending: list[str] = []
+        self._settings_wx_cb = None
         self.awake_stop = threading.Event()
         self._awake_var = tk.IntVar(value=1 if config.get("awakening.every_time", False) else 0)
         self.agent_name = config.get("agent_name", DEFAULT_AGENT_NAME) or DEFAULT_AGENT_NAME
@@ -384,6 +388,7 @@ class AgentApp:
         self._poll()
         self._update_checking = False
         self._restart_pending = False
+        self._start_wechat_watch()
         if self.cfg.get("update.enabled", True):
             self.root.after(3000, lambda: self._start_update_check(auto=True))
 
@@ -1050,6 +1055,11 @@ class AgentApp:
             self.speaker.shutdown()
         except Exception:
             pass
+        try:
+            if self.wx is not None:
+                self.wx.stop()
+        except Exception:
+            pass
         ok = False
         try:
             ok = updater_mod.restart_now()
@@ -1065,7 +1075,88 @@ class AgentApp:
         self.chat.add_note("自动重启没成功：请手动关掉程序再打开，更新会在下次启动时生效。")
         self.set_status("下次启动生效", WARN)
 
+    # ------------------------------------------------------------ 微信文件传输助手
+
+    def _start_wechat_watch(self) -> None:
+        try:
+            self.wx = wechat_mod.Watcher(self.cfg, on_command=self._on_wechat_command)
+            self.wx.start()
+            try:
+                self.brain.tools.wechat_watcher = self.wx
+            except Exception:
+                pass
+        except Exception as e:  # noqa: BLE001
+            self.wx = None
+            self.q.put(("note", f"微信监听启动失败：{e}"))
+
+    def _on_wechat_command(self, cmd: str) -> None:
+        """监听线程回调：只往 UI 队列里放，界面线程再处理。"""
+        self.q.put(("wechat_cmd", cmd or ""))
+
+    def _wx_send_async(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        w = getattr(self, "wx", None)
+        if w is not None and w.is_alive():
+            w.send(text)
+            return
+
+        def work() -> None:
+            try:
+                wechat_mod.send_now(self.cfg, text)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, name="wx-send", daemon=True).start()
+
+    def _handle_wechat_command(self, cmd: str) -> None:
+        cmd = (cmd or "").strip()
+        if not cmd:
+            reply = persona.pick(persona.GREETINGS, name=self.agent_name)
+            self.chat.add_note("微信文件传输助手来了一条唤醒词（只喊了唤醒词）。")
+            self._wx_send_async(reply)
+            self.set_status("已回复微信", GREEN)
+            return
+        if self.busy:
+            if len(self._wx_pending) < 5:
+                self._wx_pending.append(cmd)
+            self.chat.add_note(f"微信来了一条指令，手头忙完就办：{cmd[:40]}")
+            self.set_status("微信指令排队中", VIOLET)
+            return
+        self._run_wechat_command(cmd)
+
+    def _run_wechat_command(self, cmd: str) -> None:
+        if not cmd:
+            self._handle_wechat_command("")
+            return
+        self.awake_stop.set()
+        self.chat.add("user", f"【微信】{cmd}")
+        self.busy = True
+        self._wx_reply_pending = True
+        self.set_state("thinking")
+        self.set_status("处理微信指令…", VIOLET)
+        self.chat.set_typing(True)
+        if self.cfg.get("wechat.ack", True):
+            short = cmd if len(cmd) <= 40 else cmd[:40] + "…"
+            self._wx_send_async(f"收到，正在处理：{short}")
+
+        def work() -> None:
+            try:
+                out = self.brain.reply(cmd)
+                offline = self.brain.last_offline and self.cfg.has_llm
+            except Exception as e:  # noqa: BLE001
+                out, offline = f"出了点状况：{e}", False
+            self.q.put(("reply", out, offline))
+
+        threading.Thread(target=work, name="brain-wx", daemon=True).start()
+
     def quit(self) -> None:
+        try:
+            if self.wx is not None:
+                self.wx.stop()
+        except Exception:
+            pass
         try:
             self._save_geometry()
             self.cfg.save()
@@ -1118,12 +1209,18 @@ class AgentApp:
             self.set_status("待命中")
             self.set_state("speaking")
             self._safe_say(text)
+            if self._wx_reply_pending:
+                self._wx_reply_pending = False
+                self._wx_send_async(text)
             if getattr(getattr(self.brain, "tools", None), "restart_requested", False):
                 try:
                     self.brain.tools.restart_requested = False
                 except Exception:
                     pass
                 self._schedule_restart("新版本已就绪，马上重启更新，稍等几秒…", delay=2.5)
+            elif self._wx_pending and not self.busy:
+                nxt = self._wx_pending.pop(0)
+                self.root.after(300, lambda c=nxt: None if self.busy else self._run_wechat_command(c))
         elif kind == "tool":
             name, args = item[1], item[2]
             label = self._tool_label(name, args)
@@ -1148,6 +1245,16 @@ class AgentApp:
         elif kind == "update_manual":
             cb = getattr(self, "_settings_update_cb", None)
             self._settings_update_cb = None
+            if cb is not None:
+                try:
+                    cb(item[1] if len(item) > 1 else {})
+                except Exception:
+                    pass
+        elif kind == "wechat_cmd":
+            self._handle_wechat_command(item[1] if len(item) > 1 else "")
+        elif kind == "wechat_test":
+            cb = getattr(self, "_settings_wx_cb", None)
+            self._settings_wx_cb = None
             if cb is not None:
                 try:
                     cb(item[1] if len(item) > 1 else {})
@@ -1659,6 +1766,55 @@ class AgentApp:
         self._settings_update_cb = None
         upd_btn.configure(command=check_update_click)
 
+        section("微信文件传输助手（唤醒词指令）")
+        tk.Label(body, text="监听电脑端微信的「文件传输助手」：新消息里含唤醒词（默认是名字连说两遍，如「小信小信 今日工作简报」）"
+                            "就当指令执行，办完把结果回发到文件传输助手。需要电脑端微信已登录、主窗口打开着。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18)
+        wx_on_var = tk.BooleanVar(value=bool(self.cfg.get("wechat.enabled", True)))
+        tk.Checkbutton(body, text="开启文件传输助手监听", variable=wx_on_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(4, 0))
+        wx_wake_e = field("唤醒词（留空 = 名字连说两遍；多个用 | 分隔）", self.cfg.get("wechat.wake", ""))
+        tk.Label(body, text=f"当前生效的唤醒词：{'、'.join(wechat_mod.wake_words(self.cfg))}", bg=BG, fg=MUTED,
+                 font=self.font_small).pack(anchor="w", padx=18)
+        wx_row = tk.Frame(body, bg=BG)
+        wx_row.pack(anchor="w", padx=18, pady=(4, 8))
+        wx_btn = tk.Button(wx_row, text="检测微信", bg="#0f3346", fg=CYAN, relief="flat",
+                           font=self.font_small, cursor="hand2", padx=8)
+        wx_btn.pack(side="left", anchor="n")
+        wx_state = tk.Label(wx_row, text="", bg=BG, fg=MUTED, font=self.font_small,
+                            wraplength=int(280 * self.scale), justify="left")
+        wx_state.pack(side="left", padx=(8, 0))
+
+        def wx_test_done(res: dict) -> None:
+            try:
+                if not win.winfo_exists():
+                    return
+            except Exception:
+                return
+            wx_btn.configure(state="normal", text="检测微信")
+            st = res.get("state")
+            detail = str(res.get("detail") or res.get("error") or "")[:80]
+            wx_state.configure(text=f"{wechat_mod.state_label(st)}——{detail}",
+                               fg=GREEN if st == "watching" else WARN)
+
+        def test_wechat() -> None:
+            wx_btn.configure(state="disabled", text="检测中…")
+            wx_state.configure(text="正在看微信窗口…", fg=VIOLET)
+
+            def work() -> None:
+                try:
+                    res = wechat_mod.diagnose(self.cfg)
+                except Exception as e:  # noqa: BLE001
+                    res = {"state": "error", "detail": str(e)}
+                self.q.put(("wechat_test", res))
+
+            self._settings_wx_cb = wx_test_done
+            threading.Thread(target=work, name="wx-test", daemon=True).start()
+
+        self._settings_wx_cb = None
+        wx_btn.configure(command=test_wechat)
+
         def save():
             org_v = org_e.get().strip() or DEFAULT_ORG
             email_v = email_e.get().strip()
@@ -1689,6 +1845,8 @@ class AgentApp:
             self.cfg.set("awakening.every_time", bool(awake_var.get()))
             self.cfg.set("update.enabled", bool(upd_on_var.get()))
             self.cfg.set("update.auto", bool(upd_auto_var.get()))
+            self.cfg.set("wechat.enabled", bool(wx_on_var.get()))
+            self.cfg.set("wechat.wake", wx_wake_e.get().strip())
             new_mode = "hud" if mbox.current() == 0 else "script"
             mode_changed = new_mode != self.mode
             self.cfg.set("ui.mode", new_mode)
@@ -1698,6 +1856,11 @@ class AgentApp:
                 pass
             self.root.attributes("-topmost", bool(top_var.get()))
             self.cfg.save()
+            try:
+                if self.wx is not None:
+                    self.wx.poke()
+            except Exception:
+                pass
             for sid, var in skill_vars.items():
                 try:
                     skills_mod.set_enabled(sid, bool(var.get()))

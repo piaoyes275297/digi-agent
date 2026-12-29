@@ -286,6 +286,30 @@ class Brain:
                 or re.search(r"重启(?:更新|升级)|(?:立即|马上|现在就?)(?:更新|升级)", t)):
             return self.tools.dispatch("apply_update", {})
 
+        # 微信文件传输助手：监听开关 / 状态 / 主动发消息
+        m_wx_on = re.search(
+            r"^(?:帮我|请)?(开启|打开|启用|关闭|关掉|停用|关)(?:一下)?(?:电脑端?的?)?(?:微信)?(?:文件传输助手)?(?:的)?(?:监听|监控)"
+            r"(?:功能)?[吧了啊。！!～~]*$", t)
+        if m_wx_on:
+            on = m_wx_on.group(1) in ("开启", "打开", "启用")
+            setter = getattr(self.tools, "set_wechat_watch", None)
+            return setter(on) if setter else "监听开关暂时不可用。"
+        if ((re.search(r"(微信|文件传输助手).*(监听|监控)|(监听|监控).*(微信|文件传输助手)", t)
+             and re.search(r"(状态|开着|关着|开了|关没|怎么样|在监听|生效|正常|开着吗|开了吗|开着没|有没有)", t))
+                or re.fullmatch(r"(?:看看|查看|查一下)?(?:电脑端?的?)?(?:微信|文件传输助手)(?:的)?(?:监听|监控)(?:状态)?[？?。!！]*", t)):
+            return self.tools.dispatch("wechat_status", {})
+        m_wx_a = re.search(
+            r"^(?:帮我|请)?(?:发到|发往|发至)(?:我的?)?(?:电脑端?的?)?(?:微信)?(?:文件传输助手|微信)?"
+            r"\s*[：:，,\s]\s*(.+)$", t)
+        m_wx_b = re.search(
+            r"^(?:帮我|请)?(?:给|向|往|对|用|通过)?(?:我的?)?(?:电脑端?的?)?(?:微信|文件传输助手)(?:的)?(?:文件传输助手)?\s*"
+            r"(?:发(?:送|个|条|一条|一下)?(?:消息|信息)?\s*[：:，,]?\s*|说\s*[：:]\s*)(.+)$", t)
+        m_wx = m_wx_a or m_wx_b
+        if m_wx and not re.search(r"(监听|监控|状态|开启|打开|启用|关闭|关掉|停用)", t):
+            body = m_wx.group(1).strip()
+            if body:
+                return self.tools.dispatch("wechat_send", {"text": body})
+
         # 音乐：带播放模式的点歌 / 切换播放模式
         m_mp = re.search(
             r"^(?:帮我|给我|请)?(?P<mode>单曲循环|循环播放|循环放|连续播放|连续放|连播|顺序播放|一直放(?:音乐|歌)?|只放一首|播完就停)"
