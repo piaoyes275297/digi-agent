@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AGENT_NAME = "小信"
 DEFAULT_ORG = "示例区教师发展中心信息部"
 DEFAULT_SIGN = "示例区教师发展中心"
-DEFAULT_KB_ROOT = str(PROJECT_ROOT / "示例资料库")
+DEFAULT_KB_ROOT = str(PROJECT_ROOT / "工作资料库")
 
 DEFAULTS: dict[str, Any] = {
     "agent_name": DEFAULT_AGENT_NAME,
