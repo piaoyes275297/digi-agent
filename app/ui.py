@@ -682,11 +682,20 @@ class AgentApp:
             pass
 
     def _set_icon(self) -> None:
-        p = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
-        if not p.exists():
+        base = Path(__file__).resolve().parent.parent / "assets"
+        ico = base / "icon.ico"
+        png = base / "icon.png"
+        # Windows 优先用多尺寸 .ico（任务栏/标题栏小图标更清晰）；不行再退回 PNG
+        if ico.exists():
+            try:
+                self.root.iconbitmap(str(ico))
+                return
+            except Exception:
+                pass
+        if not png.exists():
             return
         try:
-            self._icon_img = tk.PhotoImage(file=str(p))
+            self._icon_img = tk.PhotoImage(file=str(png))
             self.root.iconphoto(True, self._icon_img)
         except Exception:
             pass
@@ -2335,71 +2344,6 @@ class AgentApp:
                       font=self.font_small, cursor="hand2", padx=6).pack(side="left", padx=(0, 5))
         render_skills()
 
-        section("更新（公开仓库自动升级）")
-        tk.Label(body, text="启动后自动检查公开仓库的新版本：发现新版就下载安装，空闲时重启生效（只覆盖程序文件，"
-                            "不动 data 里的资料和设置）。国内访问 GitHub 慢时，可在 data\\config.json 的 update.mirror 填加速地址。",
-                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
-                 justify="left").pack(anchor="w", padx=18)
-        upd_on_var = tk.BooleanVar(value=bool(self.cfg.get("update.enabled", True)))
-        upd_auto_var = tk.BooleanVar(value=bool(self.cfg.get("update.auto", True)))
-        tk.Checkbutton(body, text="启动时自动检查新版本", variable=upd_on_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
-                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(4, 0))
-        tk.Checkbutton(body, text="自动更新（下载安装并重启；关掉则只提示，等你说「立即更新」）", variable=upd_auto_var,
-                       bg=BG, fg=TEXT, selectcolor=PANEL2, activebackground=BG, activeforeground=TEXT,
-                       font=self.font_small).pack(anchor="w", padx=16)
-        upd_row = tk.Frame(body, bg=BG)
-        upd_row.pack(anchor="w", padx=18, pady=(4, 8))
-        upd_btn = tk.Button(upd_row, text="检查更新", bg="#0f3346", fg=CYAN, relief="flat",
-                            font=self.font_small, cursor="hand2", padx=8)
-        upd_btn.pack(side="left")
-        upd_state = tk.Label(upd_row, text=f"当前版本 v{updater_mod.VERSION}", bg=BG, fg=MUTED, font=self.font_small)
-        upd_state.pack(side="left", padx=(8, 0))
-
-        def check_update_click() -> None:
-            upd_btn.configure(state="disabled", text="检查中…")
-            upd_state.configure(text=f"当前 v{updater_mod.VERSION} · 正在检查…", fg=VIOLET)
-
-            def work() -> None:
-                try:
-                    res = updater_mod.check_and_prepare(self.cfg, auto=False)
-                except Exception as e:  # noqa: BLE001
-                    res = {"ok": False, "error": str(e)}
-                self.q.put(("update_manual", res))
-
-            def done(res: dict) -> None:
-                try:
-                    if not win.winfo_exists():
-                        return
-                except Exception:
-                    return
-                upd_btn.configure(state="normal", text="检查更新")
-                cur = res.get("current") or updater_mod.VERSION
-                if not res.get("ok"):
-                    err = str(res.get("error") or "网络不通")[:160]
-                    upd_state.configure(text=f"检查失败：{err}", fg=WARN)
-                    return
-                if not res.get("has_update"):
-                    upd_state.configure(text=f"已是最新版本 v{cur}", fg=GREEN)
-                    messagebox.showinfo("已是最新版本", f"当前 v{cur}，公开仓库里没有更新的版本。", parent=win)
-                    return
-                latest = res.get("latest") or ""
-                if res.get("prepared"):
-                    upd_state.configure(text=f"新版本 v{latest} 已下载安装，重启后生效", fg=GREEN)
-                    messagebox.showinfo("发现新版本",
-                                        f"发现新版本 v{latest}（当前 v{cur}），已经下载安装好。\n\n"
-                                        "重启程序后生效：关掉重开，或对我说「立即更新」。", parent=win)
-                else:
-                    err = str(res.get("error") or "网络原因")[:160]
-                    upd_state.configure(text=f"发现新版本 v{latest}，但下载失败", fg=WARN)
-                    messagebox.showwarning("新版本下载失败",
-                                           f"发现新版本 v{latest}，但下载没成功：\n{err}\n\n稍后再试即可。", parent=win)
-
-            self._settings_update_cb = done
-            threading.Thread(target=work, name="update-check", daemon=True).start()
-
-        self._settings_update_cb = None
-        upd_btn.configure(command=check_update_click)
-
         section("微信文件传输助手（唤醒词指令）")
         tk.Label(body, text="监听电脑端微信的「文件传输助手」：新消息里含唤醒词（默认是名字连说两遍，如「小信小信 今日工作简报」）"
                             "就当指令执行，办完把结果回发到文件传输助手。需要电脑端微信已登录、主窗口打开着。",
@@ -2619,6 +2563,72 @@ class AgentApp:
         tk.Label(sched_btn_row, text="勾选 = 启用，取消勾选 = 停用（即时生效）", bg=BG, fg=DIM,
                  font=self.font_small).pack(side="left", padx=(8, 0))
         render_schedules()
+
+        # 版本与更新（永远放在设置页最底部）
+        section("更新（公开仓库自动升级）")
+        tk.Label(body, text="启动后自动检查公开仓库的新版本：发现新版就下载安装，空闲时重启生效（只覆盖程序文件，"
+                            "不动 data 里的资料和设置）。国内访问 GitHub 慢时，可在 data\\config.json 的 update.mirror 填加速地址。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
+                 justify="left").pack(anchor="w", padx=18)
+        upd_on_var = tk.BooleanVar(value=bool(self.cfg.get("update.enabled", True)))
+        upd_auto_var = tk.BooleanVar(value=bool(self.cfg.get("update.auto", True)))
+        tk.Checkbutton(body, text="启动时自动检查新版本", variable=upd_on_var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                       activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16, pady=(4, 0))
+        tk.Checkbutton(body, text="自动更新（下载安装并重启；关掉则只提示，等你说「立即更新」）", variable=upd_auto_var,
+                       bg=BG, fg=TEXT, selectcolor=PANEL2, activebackground=BG, activeforeground=TEXT,
+                       font=self.font_small).pack(anchor="w", padx=16)
+        upd_row = tk.Frame(body, bg=BG)
+        upd_row.pack(anchor="w", padx=18, pady=(4, 8))
+        upd_btn = tk.Button(upd_row, text="检查更新", bg="#0f3346", fg=CYAN, relief="flat",
+                            font=self.font_small, cursor="hand2", padx=8)
+        upd_btn.pack(side="left")
+        upd_state = tk.Label(upd_row, text=f"当前版本 v{updater_mod.VERSION}", bg=BG, fg=MUTED, font=self.font_small)
+        upd_state.pack(side="left", padx=(8, 0))
+
+        def check_update_click() -> None:
+            upd_btn.configure(state="disabled", text="检查中…")
+            upd_state.configure(text=f"当前 v{updater_mod.VERSION} · 正在检查…", fg=VIOLET)
+
+            def work() -> None:
+                try:
+                    res = updater_mod.check_and_prepare(self.cfg, auto=False)
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "error": str(e)}
+                self.q.put(("update_manual", res))
+
+            def done(res: dict) -> None:
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                upd_btn.configure(state="normal", text="检查更新")
+                cur = res.get("current") or updater_mod.VERSION
+                if not res.get("ok"):
+                    err = str(res.get("error") or "网络不通")[:160]
+                    upd_state.configure(text=f"检查失败：{err}", fg=WARN)
+                    return
+                if not res.get("has_update"):
+                    upd_state.configure(text=f"已是最新版本 v{cur}", fg=GREEN)
+                    messagebox.showinfo("已是最新版本", f"当前 v{cur}，公开仓库里没有更新的版本。", parent=win)
+                    return
+                latest = res.get("latest") or ""
+                if res.get("prepared"):
+                    upd_state.configure(text=f"新版本 v{latest} 已下载安装，重启后生效", fg=GREEN)
+                    messagebox.showinfo("发现新版本",
+                                        f"发现新版本 v{latest}（当前 v{cur}），已经下载安装好。\n\n"
+                                        "重启程序后生效：关掉重开，或对我说「立即更新」。", parent=win)
+                else:
+                    err = str(res.get("error") or "网络原因")[:160]
+                    upd_state.configure(text=f"发现新版本 v{latest}，但下载失败", fg=WARN)
+                    messagebox.showwarning("新版本下载失败",
+                                           f"发现新版本 v{latest}，但下载没成功：\n{err}\n\n稍后再试即可。", parent=win)
+
+            self._settings_update_cb = done
+            threading.Thread(target=work, name="update-check", daemon=True).start()
+
+        self._settings_update_cb = None
+        upd_btn.configure(command=check_update_click)
 
         def save():
             org_v = org_e.get().strip() or DEFAULT_ORG

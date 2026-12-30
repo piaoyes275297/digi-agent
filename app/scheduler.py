@@ -602,8 +602,15 @@ def parse_natural(text: str, now: datetime | None = None) -> tuple[dict | None, 
         if m_date:
             date_s = f"{int(m_date.group(1)):04d}-{int(m_date.group(2)):02d}-{int(m_date.group(3)):02d}"
         else:
-            from .worktools import parse_date
-            date_s = parse_date(trig)
+            # 「今天/明天/后天」按传入的 now 算（测试/补跑都按基准时间），其余再交给 parse_date
+            _rel = {"今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2}
+            for _k, _d in _rel.items():
+                if _k in trig:
+                    date_s = (now + timedelta(days=_d)).strftime("%Y-%m-%d")
+                    break
+            if not date_s:
+                from .worktools import parse_date
+                date_s = parse_date(trig)
         if not date_s:
             return None, f"没看懂日期「{trig}」，请写 2026-12-31 / 12月31日 / 明天。"
 
