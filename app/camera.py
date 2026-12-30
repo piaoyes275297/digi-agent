@@ -31,7 +31,7 @@ def _cv2():
         import cv2  # noqa: PLC0415
     except Exception as e:  # noqa: BLE001
         raise CameraError(
-            "还没安装摄像头组件（opencv）。请双击程序目录里的 安装.bat 安装依赖，"
+            "还没安装摄像头组件（opencv）。请双击程序目录里的 安装依赖.bat 安装依赖，"
             "或在命令行执行：pip install opencv-python-headless"
         ) from e
     return cv2
