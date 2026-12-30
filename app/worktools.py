@@ -79,9 +79,10 @@ def parse_date(text: str) -> str:
 
 
 class WorkDesk:
-    def __init__(self, cfg=None, kb=None):
+    def __init__(self, cfg=None, kb=None, pkb=None):
         self.cfg = cfg
         self.kb = kb
+        self.pkb = pkb
         self.outputs: list[dict] = []
         # 工作单位 / 工作邮箱：跟随设置页（config.json 的 work 段）
         if cfg is not None:
@@ -269,10 +270,13 @@ class WorkDesk:
     SIGN = DEFAULT_SIGN
     EMAIL = ""
 
-    def _evidence(self, topic: str, limit: int = 4) -> list[str]:
-        if self.kb is None:
+    def _evidence(self, topic: str, limit: int = 4, lib=None) -> list[str]:
+        k = lib if lib is not None else self.kb
+        if k is None or not str(topic or "").strip():
             return []
-        hits = self.kb.search(topic, top_k=6)
+        if getattr(k, "is_personal", False) and not k.available:
+            return []
+        hits = k.search(topic, top_k=6)
         terms = [t for t in re.split(r"[\s，,、]+", topic) if len(t) >= 2]
         out = []
         for h in hits:
@@ -286,17 +290,73 @@ class WorkDesk:
         return out
 
     def draft(self, kind: str, topic: str, points: str = "") -> tuple[str, str, str]:
-        """返回 (标题, docx路径, 正文纯文本)。"""
+        """返回 (标题, docx路径, 正文纯文本)。个人材料（个人总结/个人简介/述职报告）只依据个人资料库。"""
         kind = (kind or "材料").strip()
         topic = (topic or "").strip().strip("《》\"“”")
+        personal_word = ""
+        if any(w in kind for w in ("个人", "述职", "简历", "自我介绍")):
+            personal_word = "简介" if any(w in kind for w in ("简介", "简历", "自我介绍")) else ("述职" if "述职" in kind else "总结")
         if not topic:
-            topic = "单位重点工作"
+            topic = "个人工作" if personal_word else "单位重点工作"
         now = datetime.now()
         date_cn = f"{now.year}年{now.month}月{now.day}日"
-        ev = self._evidence(topic)
+        ev_query = ("工作 总结 荣誉 获奖 负责 主持 主要成员 参与" if personal_word
+                    else "") if topic == "个人工作" else topic
+        ev = self._evidence(ev_query, lib=(self.pkb if personal_word else self.kb))
         extra = [p.strip() for p in re.split(r"[\n；;]+", points or "") if p.strip()]
         evidence_lines = [f"{i + 1}. {s}" for i, s in enumerate((extra + ev)[:5])]
-        ev_block = "\n".join(evidence_lines) if evidence_lines else "1. 【请补充本条工作的具体做法与成效，可加入学校、场次、人次、获奖等数据】"
+        if evidence_lines:
+            ev_block = "\n".join(evidence_lines)
+        elif personal_word:
+            ev_block = "1. 【请补充本人负责/参与的具体工作、本人角色（主持、牵头、主要成员等）与可核实成效；只写有个人资料库材料支撑的内容】"
+        else:
+            ev_block = "1. 【请补充本条工作的具体做法与成效，可加入学校、场次、人次、获奖等数据】"
+
+        if personal_word:
+            word = {"简介": "个人简介", "述职": "述职报告", "总结": "个人工作总结"}[personal_word]
+            if topic == "个人工作":
+                title = f"{now.year}年度{word}" if personal_word != "简介" else word
+            elif word in topic or "个人" in topic or "述职" in topic:
+                title = topic
+            else:
+                title = f"{topic}{word}"
+            disc = "说明：本材料只依据个人资料库中的本人材料；单位集体成绩未经个人贡献证据（负责人、牵头人、主要成员、第一完成人等）确认，不写成个人成绩。"
+            if personal_word == "简介":
+                body = f"""【姓名】，【性别】，【出生年月】，【学历】，现为{self.DEPT}【职务/职称】。现将个人情况简介如下。
+一、基本情况与工作经历
+{ev_block}
+二、主要工作与业绩
+（一）【待补充：本人负责/牵头/作为主要成员参与的重点工作，写明本人角色（主持、牵头、主要成员等）、具体做法与成效、可核实数据】
+三、个人荣誉与成果
+【待补充：本人获得的荣誉、奖项、聘书、发表成果等；集体荣誉须有本人贡献证据才能写成个人荣誉】
+四、专业发展方向
+【待补充】
+{disc}"""
+            elif personal_word == "述职":
+                body = f"""各位领导、同志们：
+现将本人{now.year}年度履职情况报告如下。
+一、主要工作及成效
+{ev_block}
+二、存在问题与不足
+一是【待补充】；二是【待补充】。
+三、下一步工作打算
+（一）【待补充】。
+（二）【待补充】。
+{disc}"""
+            else:
+                work_topic = "本职工作" if topic == "个人工作" else topic
+                body = f"""一年来，本人认真履行岗位职责，围绕{work_topic}扎实开展工作。现将个人工作总结如下。
+一、主要工作及成效
+{ev_block}
+二、存在的不足
+一是【待补充】；二是【待补充】。
+三、下一步努力方向
+（一）【待补充】。
+（二）【待补充】。
+{disc}"""
+            path = docgen.unique_path("个人材料", title)
+            docgen.build_docx(title, body, path, with_sign=False)
+            return title, str(path), body
 
         kw = kind
         if any(k in kw for k in ("通知",)):

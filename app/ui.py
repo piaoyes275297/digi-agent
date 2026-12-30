@@ -572,13 +572,14 @@ class ChatView(tk.Frame):
 
 
 class AgentApp:
-    def __init__(self, root: tk.Tk, config, speaker, listener, brain, kb=None, desk=None):
+    def __init__(self, root: tk.Tk, config, speaker, listener, brain, kb=None, desk=None, pkb=None):
         self.root = root
         self.cfg = config
         self.speaker = speaker
         self.listener = listener
         self.brain = brain
         self.kb = kb
+        self.pkb = pkb if pkb is not None else getattr(brain, "pkb", None)
         self.desk = desk or getattr(brain, "desk", None)
         self.q: queue.Queue = queue.Queue()
         self.busy = False
@@ -1168,8 +1169,9 @@ class AgentApp:
         m.add_checkbutton(label="每次启动都完整觉醒", variable=self._awake_var, command=self._toggle_awake_always)
         m.add_command(label="刷新程序目录", command=self.refresh_catalog)
         m.add_separator()
-        m.add_command(label=f"重建资料索引（{self.kb.root if self.kb is not None else DEFAULT_KB_ROOT}）", command=self.rebuild_kb)
-        m.add_command(label="打开资料库文件夹", command=lambda: self._open_dir(self.cfg.get("kb.root", DEFAULT_KB_ROOT)))
+        m.add_command(label="重建资料索引（工作 + 个人）", command=self.rebuild_kb)
+        m.add_command(label="打开工作资料库文件夹", command=lambda: self._open_dir(self.cfg.get("kb.root", DEFAULT_KB_ROOT)))
+        m.add_command(label="打开个人资料库文件夹", command=self._open_personal_kb)
         m.add_command(label="打开产出文件夹", command=lambda: self._open_dir(
             str(Path(__file__).resolve().parent.parent / "data" / "outputs")))
         m.add_separator()
@@ -1186,6 +1188,16 @@ class AgentApp:
             os.startfile(path)
         except Exception as e:  # noqa: BLE001
             self.chat.add_note(f"打不开文件夹：{e}")
+
+    def _open_personal_kb(self) -> None:
+        root = (self.cfg.get("kb.personal_root", "") or "").strip()
+        if not root:
+            self.chat.add_note("个人资料库还没配置：请到 设置 → 资料库 → 个人资料文件夹 填写（放个人简历、个人总结、个人荣誉、职称材料等）。")
+            return
+        if not Path(root).exists():
+            self.chat.add_note(f"个人资料库文件夹不存在：{root}（请到设置里改路径）")
+            return
+        self._open_dir(root)
 
     # ------------------------------------------------------------ 状态/读数
 
@@ -1394,7 +1406,7 @@ class AgentApp:
     def rebuild_kb(self) -> None:
         self.awake_stop.set()
         self.set_status("重建资料索引…", VIOLET)
-        self.chat.add_note("开始重建资料索引（增量：只重新解析有变化的文件）…")
+        self.chat.add_note("开始重建资料索引（工作资料库 + 个人资料库；增量：只重新解析有变化的文件）…")
         self.busy = True
         self.chat.set_typing(True)
 
@@ -1411,6 +1423,9 @@ class AgentApp:
 
                 st = self.kb.build(progress=prog)
                 self.q.put(("kb_done", st))
+                if self.pkb is not None and self.pkb.available:
+                    st2 = self.pkb.build(progress=prog)
+                    self.q.put(("kb_done", st2))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("kb_err", str(e)))
 
@@ -1912,7 +1927,8 @@ class AgentApp:
             self.chat.set_typing(False)
             self.refresh_stats()
             self.set_status("索引已更新", GREEN)
-            self.chat.add_note(f"资料索引重建完成：{st.get('files')} 份文件，{st.get('docs_indexed')} 篇正文，"
+            label = st.get('label') or '资料索引'
+            self.chat.add_note(f"{label}重建完成：{st.get('files')} 份文件，{st.get('docs_indexed')} 篇正文，"
                                f"{st.get('chunks')} 个段落，用时 {st.get('seconds')} 秒。")
             self.brain.set_memory()
         elif kind == "kb_err":
@@ -2063,30 +2079,37 @@ class AgentApp:
             show="" if show_auth.get() else "•"), bg=BG, fg=MUTED, selectcolor=PANEL2,
             activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=16)
 
-        section("工作资料")
-        tk.Label(body, text="工作资料文件夹", bg=BG, fg=MUTED, font=self.font_small).pack(anchor="w", padx=18)
-        kb_row = tk.Frame(body, bg=BG)
-        kb_row.pack(fill="x", padx=18, pady=(0, 3))
-        kb_e = tk.Entry(kb_row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN,
-                        font=self.font_body, highlightthickness=1, highlightbackground=LINE,
-                        highlightcolor=CYAN_DEEP)
-        kb_e.insert(0, self.cfg.get("kb.root", DEFAULT_KB_ROOT))
-        kb_e.pack(side="left", fill="x", expand=True, ipady=4)
+        section("资料库（工作 / 个人）")
 
-        def browse_kb():
-            init = kb_e.get().strip()
-            cur = Path(init) if init else Path.home()
-            if not cur.exists():
-                cur = Path(cur.anchor) if cur.anchor else Path.home()
-            picked = filedialog.askdirectory(parent=win, initialdir=str(cur), title="选择工作资料文件夹")
-            if picked:
-                kb_e.delete(0, "end")
-                kb_e.insert(0, str(Path(picked)))
+        def path_row(label, init_value, title):
+            tk.Label(body, text=label, bg=BG, fg=MUTED, font=self.font_small).pack(anchor="w", padx=18)
+            row = tk.Frame(body, bg=BG)
+            row.pack(fill="x", padx=18, pady=(0, 3))
+            e = tk.Entry(row, bg="#0a1622", fg=TEXT, relief="flat", insertbackground=CYAN,
+                         font=self.font_body, highlightthickness=1, highlightbackground=LINE,
+                         highlightcolor=CYAN_DEEP)
+            e.insert(0, init_value or "")
+            e.pack(side="left", fill="x", expand=True, ipady=4)
 
-        tk.Button(kb_row, text="浏览…", command=browse_kb, bg="#0f3346", fg=CYAN, relief="flat",
-                  font=self.font_small, cursor="hand2", padx=8).pack(side="left", padx=(6, 0))
-        tk.Label(body, text="原件只读；改完路径保存后会自动在后台重建资料索引。", bg=BG, fg=MUTED,
-                 font=self.font_small).pack(anchor="w", padx=18)
+            def browse():
+                init = e.get().strip()
+                cur = Path(init) if init else Path.home()
+                if not cur.exists():
+                    cur = Path(cur.anchor) if cur.anchor else Path.home()
+                picked = filedialog.askdirectory(parent=win, initialdir=str(cur), title=title)
+                if picked:
+                    e.delete(0, "end")
+                    e.insert(0, str(Path(picked)))
+
+            tk.Button(row, text="浏览…", command=browse, bg="#0f3346", fg=CYAN, relief="flat",
+                      font=self.font_small, cursor="hand2", padx=8).pack(side="left", padx=(6, 0))
+            return e
+
+        kb_e = path_row("工作资料文件夹（单位 / 集体资料）", self.cfg.get("kb.root", DEFAULT_KB_ROOT), "选择工作资料文件夹")
+        pkb_e = path_row("个人资料文件夹（个人简历、个人总结、个人荣誉、职称材料等；留空 = 暂不启用）",
+                         self.cfg.get("kb.personal_root", ""), "选择个人资料文件夹")
+        tk.Label(body, text="工作资料库只放单位 / 集体资料，写单位总结、汇报、通知等公共材料只用它；个人资料库只放本人材料，写个人简介、个人总结、述职报告等个人材料才用。两库严格分开、不能相同；原件只读；改完路径保存后会自动在后台重建索引。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=520, justify="left").pack(anchor="w", padx=18)
 
         section("大脑（OpenAI 兼容接口）")
         base_e = field("API 地址", self.cfg.get("llm.base_url", ""))
@@ -2635,14 +2658,24 @@ class AgentApp:
             email_v = email_e.get().strip()
             code_v = auth_e.get().strip()
             kb_new = kb_e.get().strip().strip('"') or DEFAULT_KB_ROOT
+            pkb_new = pkb_e.get().strip().strip('"')
             if email_v and "@" not in email_v:
                 messagebox.showwarning("邮箱格式不对", f"工作邮箱看起来不像邮箱：\n{email_v}", parent=win)
                 return
             if not Path(kb_new).exists():
                 messagebox.showwarning("路径不存在", f"找不到工作资料文件夹：\n{kb_new}\n\n请检查盘符 / 网络连接后再保存。", parent=win)
                 return
+            if pkb_new:
+                if not Path(pkb_new).exists():
+                    messagebox.showwarning("路径不存在", f"找不到个人资料文件夹：\n{pkb_new}\n\n请检查盘符 / 网络连接后再保存。", parent=win)
+                    return
+                if os.path.normcase(os.path.normpath(pkb_new)) == os.path.normcase(os.path.normpath(kb_new)):
+                    messagebox.showwarning("文件夹不能相同", "个人资料文件夹不能和工作资料文件夹相同，否则公私资料会混在一起。", parent=win)
+                    return
             old_root = self.cfg.get("kb.root", DEFAULT_KB_ROOT) or ""
             root_changed = os.path.normcase(os.path.normpath(str(old_root))) != os.path.normcase(os.path.normpath(kb_new))
+            old_pkb = (self.cfg.get("kb.personal_root", "") or "").strip()
+            pkb_changed = os.path.normcase(os.path.normpath(old_pkb)) != os.path.normcase(os.path.normpath(pkb_new))
 
             self.cfg.set("agent_name", name_e.get().strip() or DEFAULT_AGENT_NAME)
             self.cfg.set("user_name", user_e.get().strip())
@@ -2653,6 +2686,7 @@ class AgentApp:
             self.cfg.set("llm.model", model_e.get().strip() or "deepseek-chat")
             self.cfg.set("llm.api_key", key_e.get().strip())
             self.cfg.set("kb.root", kb_new)
+            self.cfg.set("kb.personal_root", pkb_new)
             apply_voice_fields()
             self.cfg.set("stt.culture", sbox.get())
             self.cfg.set("ui.always_on_top", bool(top_var.get()))
@@ -2702,15 +2736,23 @@ class AgentApp:
                 self.hud.itemconfigure("name", text=self.agent_name)
             except Exception:
                 pass
-            # 工作资料文件夹变化 → 更新根目录并自动重建索引
+            # 工作 / 个人资料文件夹变化 → 更新根目录并自动重建索引
             if root_changed and self.kb is not None:
                 try:
                     self.kb.root = Path(kb_new)
                     self.kb.meta, self.kb.chunks, self.kb.stats_data = [], [], {}
                     self.kb._postings = None
-                    self.root.after(200, self.rebuild_kb)
                 except Exception:
                     pass
+            if pkb_changed and self.pkb is not None:
+                try:
+                    self.pkb.root = Path(pkb_new) if pkb_new else None
+                    self.pkb.meta, self.pkb.chunks, self.pkb.stats_data = [], [], {}
+                    self.pkb._postings = None
+                except Exception:
+                    pass
+            if root_changed or pkb_changed:
+                self.root.after(200, self.rebuild_kb)
             self.set_status("配置已保存", GREEN)
             if mode_changed:
                 messagebox.showinfo("界面风格已切换", f"重开一次{self.agent_name}就会换成新样式。", parent=win)

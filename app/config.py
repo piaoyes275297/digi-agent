@@ -16,6 +16,7 @@ DEFAULT_AGENT_NAME = "小信"
 DEFAULT_ORG = "示例区教师发展中心信息部"
 DEFAULT_SIGN = "示例区教师发展中心"
 DEFAULT_KB_ROOT = str(PROJECT_ROOT / "工作资料库")
+DEFAULT_PERSONAL_KB_ROOT = str(PROJECT_ROOT / "个人资料库")
 
 DEFAULTS: dict[str, Any] = {
     "agent_name": DEFAULT_AGENT_NAME,
@@ -68,6 +69,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "kb": {
         "root": DEFAULT_KB_ROOT,
+        "personal_root": DEFAULT_PERSONAL_KB_ROOT,   # 个人资料库；留空=不启用
     },
     "mail": {
         "imap_host": "",

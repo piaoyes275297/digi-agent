@@ -75,20 +75,28 @@ def _fn(name: str, desc: str, props: dict, required: list[str] | None = None) ->
 
 SCHEMA: list[dict] = [
     # ---------------- 工作工具 ----------------
-    _fn("search_archive", "在资料库（Z:\\信息部工作，全部资料）中检索正文。写材料、查数据、找依据前先用它。返回相关段落与文件。",
+    _fn("search_archive", "在资料库中检索正文，返回相关段落与文件。写材料、查数据、找依据前先用它。"
+        "lib='work'（默认）查工作资料库（Z:\\信息部工作，单位/集体资料）；lib='personal' 查个人资料库（个人简历、个人总结、个人荣誉、职称材料等个人材料，只用于写个人简介、个人总结、述职等个人材料）。两库严格分开：写单位材料绝不查个人库。",
         {"query": {"type": "string", "description": "检索关键词，如「2026年精品课获奖」「正版化采购数量」"},
+         "lib": {"type": "string", "enum": ["work", "personal"],
+                 "description": "查哪个资料库：work=工作资料库（默认，单位/集体资料）；personal=个人资料库（仅个人材料）"},
          "year": {"type": "string", "description": "限定年份，如 2026，可空"},
          "top_k": {"type": "integer", "description": "返回条数，默认 6"}}, ["query"]),
-    _fn("ask_archive", "向资料库提问，返回带出处的要点摘要（本地检索）。适合快速查事实。",
-        {"question": {"type": "string", "description": "问题，如「2025年精品课拿了多少省级奖」"}}, ["question"]),
-    _fn("read_document", "读取资料库中某份文档的正文内容，path 可以是资料库相对路径或绝对路径。",
-        {"path": {"type": "string", "description": "文档相对路径（如 2026年工作/xxx.docx）或绝对路径"}}, ["path"]),
-    _fn("list_archive_files", "按文件名/路径查找资料库里的任意文件（含表格、照片、压缩包）。",
-        {"keyword": {"type": "string", "description": "文件名关键词"}, "year": {"type": "string", "description": "限定年份，可空"},
+    _fn("ask_archive", "向资料库提问，返回带出处的要点摘要（本地检索）。适合快速查事实。lib 默认 work=工作资料库；lib='personal'=个人资料库。",
+        {"question": {"type": "string", "description": "问题，如「2025年精品课拿了多少省级奖」"},
+         "lib": {"type": "string", "enum": ["work", "personal"],
+                 "description": "work=工作资料库（默认）；personal=个人资料库"}}, ["question"]),
+    _fn("read_document", "读取资料库中某份文档的正文内容，path 可以是资料库相对路径或绝对路径（工作资料库、个人资料库均可）。",
+        {"path": {"type": "string", "description": "文档相对路径（如 2026信息部工作/xxx.docx；个人资料库则填其相对路径）或绝对路径"}}, ["path"]),
+    _fn("list_archive_files", "按文件名/路径查找资料库里的任意文件（含表格、照片、压缩包）。lib 默认 work=工作资料库；lib='personal'=个人资料库。",
+        {"keyword": {"type": "string", "description": "文件名关键词"},
+         "lib": {"type": "string", "enum": ["work", "personal"],
+                 "description": "work=工作资料库（默认）；personal=个人资料库"},
+         "year": {"type": "string", "description": "限定年份，可空"},
          "limit": {"type": "integer", "description": "最多返回条数，默认 20"}}, ["keyword"]),
-    _fn("archive_stats", "查看资料库概况：文件总数、已解析文档数、按年份分布、最近入库文件。", {}),
+    _fn("archive_stats", "查看资料库概况：工作资料库与个人资料库各自的文件总数、已解析文档数、按年份分布、最近入库文件。", {}),
     _fn("write_material", "按公文模板起草一份材料初稿并导出 Word。kind 可选：通知、方案、工作计划、工作总结、汇报材料、讲话稿、新闻稿。适合需要快速成稿；若要精雕细琢，请自己写好全文后调用 export_document。",
-        {"kind": {"type": "string", "description": "通知/方案/工作计划/工作总结/汇报材料/讲话稿/新闻稿"},
+        {"kind": {"type": "string", "description": "通知/方案/工作计划/工作总结/汇报材料/讲话稿/新闻稿；写个人材料用：个人总结/个人简介/述职报告（只依据个人资料库，绝不把单位集体成绩写成个人成绩）"},
          "topic": {"type": "string", "description": "主题，如「2026年国家智慧教育平台教师数字素养提升实践活动」"},
          "points": {"type": "string", "description": "补充要点，可空；多条用换行分隔"}}, ["kind", "topic"]),
     _fn("export_document", "把成稿导出为规范公文排版的 Word（.docx），保存到产出目录并展示给用户。适合在你自己撰写完整正文后调用。",
@@ -244,12 +252,19 @@ SCHEMA: list[dict] = [
 class Tools:
     def __init__(self, config, catalog: list[dict] | None = None,
                  confirm: Callable[[str, str], bool] | None = None,
-                 kb=None, desk: WorkDesk | None = None):
+                 kb=None, pkb=None, desk: WorkDesk | None = None):
         self.cfg = config
         self.catalog = catalog or []
         self._confirm = confirm or (lambda t, d: True)
         self.kb = kb
-        self.desk = desk or WorkDesk(config, kb)
+        if pkb is None and config is not None:
+            try:
+                from .kb import KB as _KB
+                pkb = _KB(config, "personal")
+            except Exception:  # noqa: BLE001
+                pkb = None
+        self.pkb = pkb
+        self.desk = desk or WorkDesk(config, kb, pkb)
         root_txt = str(kb.root) if kb is not None else str((config.get("kb.root", DEFAULT_KB_ROOT) if config else DEFAULT_KB_ROOT))
         self.schema = copy.deepcopy(SCHEMA)
         for item in self.schema:
@@ -289,68 +304,111 @@ class Tools:
         cand = Path(p)
         if cand.exists() or cand.is_absolute():
             return cand
-        if self.kb is not None:
-            c2 = self.kb.root / p
+        for k in (self.kb, self.pkb):
+            if k is None or k.root is None:
+                continue
+            c2 = Path(k.root) / p
             if c2.exists():
                 return c2
         return cand
 
+    def _get_lib(self, lib: str = "work"):
+        """按 lib 取资料库：work=工作资料库（默认），personal=个人资料库；两库严格分开。"""
+        key = (lib or "work").strip().lower()
+        if key in ("personal", "personal_kb", "个人", "个人库", "个人资料库", "mine", "private"):
+            return self.pkb
+        if key in ("work", "work_kb", "工作", "工作库", "工作资料库", "单位", "archive", "public", "default"):
+            return self.kb
+        return None
+
+    @staticmethod
+    def _lib_unavailable(k) -> str:
+        if k is None:
+            return "资料库还没接上。"
+        if getattr(k, "is_personal", False):
+            return ("个人资料库还没配置，或文件夹不存在。请到 设置 → 资料库 → 个人资料文件夹 填上个人资料文件夹"
+                    "（放个人简历、个人总结、个人荣誉、职称材料等），保存后会自动建索引。")
+        return f"{k.label}文件夹暂时打不开：{k.root}（请检查盘符或网络连接）。"
+
     def _in_archive(self, p: Path) -> bool:
-        try:
-            root = (self.kb.root if self.kb is not None else Path(DEFAULT_KB_ROOT)).resolve()
-            return root in p.resolve().parents or p.resolve() == root
-        except Exception:
-            return False
+        for k in (self.kb, self.pkb):
+            if k is None or k.root is None:
+                continue
+            try:
+                root = Path(k.root).resolve()
+                rp = p.resolve()
+                if root in rp.parents or rp == root:
+                    return True
+            except Exception:
+                continue
+        return False
 
     # ------------------------------------------------------------ 工作工具
 
-    def _t_search_archive(self, query: str = "", year: str = "", top_k: int = 6) -> str:
-        if self.kb is None:
-            return "资料库还没接上。"
-        hits = self.kb.search(query, year=year or None, top_k=int(top_k or 6))
+    def _t_search_archive(self, query: str = "", year: str = "", top_k: int = 6, lib: str = "work") -> str:
+        k = self._get_lib(lib)
+        if k is None:
+            return "没有这个资料库：lib 只能填 work（工作资料库）或 personal（个人资料库）。"
+        if k.is_personal and not k.available:
+            return self._lib_unavailable(k)
+        hits = k.search(query, year=year or None, top_k=int(top_k or 6))
         if not hits:
-            files = self.kb.find_files(query, year=year or None, limit=8)
+            files = k.find_files(query, year=year or None, limit=8)
             if files:
-                return "没有正文命中，但找到这些相关文件：\n" + "\n".join(
+                return f"{k.label}没有正文命中，但找到这些相关文件：\n" + "\n".join(
                     f"- {f['rel']}（{f['size'] // 1024}KB）" for f in files)
-            return f"资料库里没找到和「{query}」相关的内容。"
-        lines = [f"在资料库找到 {len(hits)} 段相关内容（{self.kb.root}）："]
+            return f"{k.label}里没找到和「{query}」相关的内容。"
+        lines = [f"在{k.label}（{k.root}）找到 {len(hits)} 段相关内容："]
         for i, h in enumerate(hits, 1):
             lines.append(f"[{i}] {h['name']}｜{h['year']}｜{h['cat']}｜相关性 {h['score']}\n路径：{h['rel']}\n内容：{h['text'][:480]}")
         return "\n\n".join(lines)
 
-    def _t_ask_archive(self, question: str = "") -> str:
-        if self.kb is None:
-            return "资料库还没接上。"
-        text, _ = self.kb.answer(question)
+    def _t_ask_archive(self, question: str = "", lib: str = "work") -> str:
+        k = self._get_lib(lib)
+        if k is None:
+            return "没有这个资料库：lib 只能填 work（工作资料库）或 personal（个人资料库）。"
+        if k.is_personal and not k.available:
+            return self._lib_unavailable(k)
+        text, _ = k.answer(question)
         return text
+
+    def _locate_doc(self, p: Path):
+        for k in (self.kb, self.pkb):
+            if k is None or k.root is None:
+                continue
+            try:
+                rel = str(p.resolve().relative_to(Path(k.root).resolve())).replace("\\", "/")
+                return k, rel
+            except Exception:
+                continue
+        return None, None
 
     def _t_read_document(self, path: str = "") -> str:
         p = self._rel_or_abs(path)
-        rel = None
-        if self.kb is not None:
-            try:
-                rel = str(p.resolve().relative_to(self.kb.root.resolve())).replace("\\", "/")
-            except Exception:
-                rel = None
-        if rel:
-            txt = self.kb.doc_text(rel, max_chars=7000)
+        k, rel = self._locate_doc(p)
+        if rel is not None and k is not None:
+            txt = k.doc_text(rel, max_chars=7000)
+            label = k.label
         elif p.exists() and p.is_file():
             from .kb import extract_text
             txt = extract_text(p)[:7000]
+            label = ""
         else:
             return f"找不到文档：{path}"
         if not txt:
             return f"《{p.name}》里没抽出正文（可能是扫描件、图片或旧版 doc 格式）。"
-        return f"《{p.name}》正文（节选）：\n{txt}"
+        return f"《{p.name}》正文（节选）{('· ' + label) if label else ''}：\n{txt}"
 
-    def _t_list_archive_files(self, keyword: str = "", year: str = "", limit: int = 20) -> str:
-        if self.kb is None:
-            return "资料库还没接上。"
-        files = self.kb.find_files(keyword, year=year or None, limit=int(limit or 20))
+    def _t_list_archive_files(self, keyword: str = "", year: str = "", limit: int = 20, lib: str = "work") -> str:
+        k = self._get_lib(lib)
+        if k is None:
+            return "没有这个资料库：lib 只能填 work（工作资料库）或 personal（个人资料库）。"
+        if k.is_personal and not k.available:
+            return self._lib_unavailable(k)
+        files = k.find_files(keyword, year=year or None, limit=int(limit or 20))
         if not files:
-            return f"资料库里没有文件名包含「{keyword}」的文件。"
-        lines = [f"找到 {len(files)} 个文件："]
+            return f"{k.label}里没有文件名包含「{keyword}」的文件。"
+        lines = [f"在{k.label}找到 {len(files)} 个文件："]
         for f in files:
             lines.append(f"- {f['rel']}（{f['year']} · {f['size'] // 1024}KB）")
         return "\n".join(lines)
@@ -358,14 +416,24 @@ class Tools:
     def _t_archive_stats(self) -> str:
         if self.kb is None:
             return "资料库还没接上。"
-        st = self.kb.stats()
-        years = "、".join(f"{k}年{v}份" for k, v in (st.get("by_year") or {}).items())
-        recent = self.kb.recent(4)
-        lines = [f"资料库根目录：{st.get('root')}",
-                 f"文件总数 {st.get('files')} 份（{st.get('size_gb')} GB），可解析文档 {st.get('docs_total')} 篇，已入库正文 {st.get('docs_indexed')} 篇 / {st.get('chunks')} 个段落。",
-                 f"年份分布：{years}", "最近更新的文件："]
-        for f in recent:
-            lines.append(f"- {f['name']}（{datetime.fromtimestamp(f['mtime']):%Y-%m-%d} · {f['cat']}）")
+        lines: list[str] = []
+        for k in (self.kb, self.pkb):
+            if k is None:
+                continue
+            if k.is_personal and not k.available:
+                lines.append("【个人资料库】未配置（设置 → 资料库 → 个人资料文件夹 可填写：个人简历、个人总结、个人荣誉、职称材料等放这里，只在写个人材料时使用）。")
+                continue
+            st = k.stats()
+            years = "、".join(f"{y}年{n}份" for y, n in (st.get("by_year") or {}).items())
+            lines.append(f"【{k.label}】根目录：{st.get('root')}")
+            lines.append(f"文件总数 {st.get('files')} 份（{st.get('size_gb')} GB），可解析文档 {st.get('docs_total')} 篇，已入库正文 {st.get('docs_indexed')} 篇 / {st.get('chunks')} 个段落。")
+            if years:
+                lines.append(f"年份分布：{years}")
+            recent = k.recent(4)
+            if recent:
+                lines.append("最近更新的文件：" + "；".join(
+                    f"{f['name']}（{datetime.fromtimestamp(f['mtime']):%Y-%m-%d} · {f['cat']}）" for f in recent))
+        lines.append("提示：写单位材料只用工作资料库；写个人简介、个人总结、述职报告等个人材料用个人资料库，两库不得混用。")
         return "\n".join(lines)
 
     def _t_write_material(self, kind: str = "通知", topic: str = "", points: str = "") -> str:
@@ -1025,6 +1093,9 @@ class Tools:
         if not root and self.kb is not None:
             for f in self.kb.find_files(q, limit=15):
                 found.append(str(self.kb.root / f["rel"]))
+        if not root and self.pkb is not None and self.pkb.available:
+            for f in self.pkb.find_files(q, limit=10):
+                found.append(str(self.pkb.root / f["rel"]))
         roots = [root] if root else [str(Path.home()), "E:\\work"]
         deadline = time.time() + 15
         for r in roots:
@@ -1076,7 +1147,7 @@ class Tools:
     def _t_write_file(self, path: str = "", content: str = "") -> str:
         p = Path(_expand(path))
         if self._in_archive(p):
-            return "资料库原件目录是只读的，不能往资料库里写文件；请写到 data/outputs 或桌面。"
+            return "资料库原件目录（工作资料库 / 个人资料库）是只读的，不能往里写文件；请写到 data/outputs 或桌面。"
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")

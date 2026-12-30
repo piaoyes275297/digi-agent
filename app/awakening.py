@@ -11,7 +11,7 @@ from .config import DEFAULTS
 from .logs import data_dir
 
 
-def scan(kb=None, desk=None, has_llm: bool = False) -> dict:
+def scan(kb=None, desk=None, has_llm: bool = False, pkb=None) -> dict:
     facts: dict = {"has_llm": has_llm, "clock": _clock(datetime.now())}
     try:
         if kb is not None:
@@ -29,6 +29,11 @@ def scan(kb=None, desk=None, has_llm: bool = False) -> dict:
                 f = rec[0]
                 facts["latest_name"] = f["name"]
                 facts["latest_date"] = datetime.fromtimestamp(f["mtime"]).strftime("%m月%d日")
+    except Exception:
+        pass
+    try:
+        if pkb is not None and getattr(pkb, "available", False):
+            facts["personal_files"] = pkb.stats().get("files", 0)
     except Exception:
         pass
     try:
@@ -110,7 +115,7 @@ def compose(facts: dict, config=None, first_time: bool = True) -> list[str]:
             lines.append("大模型大脑已接通，能查、能写、能跑腿。")
         else:
             lines.append("大模型还没接通，不过本地资料库、写材料、台账待办照样能干活。")
-        lines.append("电脑是你的，资料库是单位的，我是住在这儿的那个数字同事。")
+        lines.append("电脑是你的，工作资料库是单位的，个人资料库是你自己的，我是住在这儿的那位数字同事。")
         lines.append("今天想干点啥？查资料、写材料、记台账，或者随便聊两句都行。")
     else:
         lines.append(f"{name}重新上线。")

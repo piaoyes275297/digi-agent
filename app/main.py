@@ -53,16 +53,17 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = Config()
     kb = KB(cfg)
-    desk = WorkDesk(cfg, kb)
+    pkb = KB(cfg, "personal")
+    desk = WorkDesk(cfg, kb, pkb)
     speaker = Speaker(cfg)
     speaker.start()
     listener = Listener(cfg)
     confirmer = Confirmer()
-    tools = Tools(cfg, catalog=[], confirm=confirmer, kb=kb, desk=desk)
-    brain = Brain(cfg, tools, kb=kb, desk=desk, catalog=[])
+    tools = Tools(cfg, catalog=[], confirm=confirmer, kb=kb, pkb=pkb, desk=desk)
+    brain = Brain(cfg, tools, kb=kb, desk=desk, catalog=[], pkb=pkb)
 
     root = tk.Tk()
-    app = AgentApp(root, cfg, speaker, listener, brain, kb=kb, desk=desk)
+    app = AgentApp(root, cfg, speaker, listener, brain, kb=kb, desk=desk, pkb=pkb)
     confirmer.cb = app.confirm
 
     def _cached_app_count() -> int:
@@ -77,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         def _awake() -> None:
             from . import awakening
             try:
-                facts = awakening.scan(kb, desk, has_llm=cfg.has_llm)
+                facts = awakening.scan(kb, desk, has_llm=cfg.has_llm, pkb=pkb)
             except Exception as e:  # noqa: BLE001
                 log.warning("环境扫描失败: %s", e)
                 facts = {"has_llm": cfg.has_llm}
@@ -92,13 +93,20 @@ def main(argv: list[str] | None = None) -> int:
         root.after(800, lambda: app.chat.add("assistant", hello))
         root.after(1000, lambda: speaker.say(hello))
 
-    # 首次运行且索引为空：后台自动建索引
-    if not kb.chunks:
+    # 首次运行且索引为空：后台自动建索引（工作资料库、已配置的个人资料库各自建）
+    need_work = not kb.chunks
+    need_personal = bool(pkb is not None and pkb.available and not pkb.chunks)
+    if need_work or need_personal:
         def _first_build():
             try:
-                app.q.put(("note", "资料索引为空，正在首次建立（约 1-2 分钟）…"))
-                st = kb.build(progress=lambda m: app.q.put(("note", m)))
-                app.q.put(("kb_done", st))
+                if need_work:
+                    app.q.put(("note", "工作资料索引为空，正在首次建立（约 1-2 分钟）…"))
+                    st = kb.build(progress=lambda m: app.q.put(("note", m)))
+                    app.q.put(("kb_done", st))
+                if need_personal:
+                    app.q.put(("note", "个人资料索引为空，正在建立（只索引个人资料文件夹）…"))
+                    st2 = pkb.build(progress=lambda m: app.q.put(("note", m)))
+                    app.q.put(("kb_done", st2))
             except Exception as e:  # noqa: BLE001
                 app.q.put(("kb_err", str(e)))
 
@@ -133,8 +141,12 @@ def selftest() -> int:
     print("== 工具数量 ==", len(SCHEMA))
     cfg = Config()
     kb = KB(cfg)
+    pkb = KB(cfg, "personal")
     st = kb.stats()
+    pst = pkb.stats()
     print("== 配置 ==", cfg.path, "has_llm=", cfg.has_llm, "| kb root=", kb.root)
+    print("== 个人资料库 ==", (f"已配置 root={pkb.root} | files={pst.get('files', 0)} docs={pst.get('docs_indexed', 0)}"
+                            if pkb.available else "未配置（设置 → 资料库 → 个人资料文件夹）"))
     print("== 技能 ==", len(skills.scan()), "个 |", skills.summary_text().splitlines()[0])
     from . import updater
     _us = updater.settings(cfg)
@@ -156,10 +168,10 @@ def selftest() -> int:
     print("== 简报 ==")
     print(desk.work_brief()[:400])
     # 离线模式（强制去掉 key）走一遍本地路由
-    tools = Tools(cfg, catalog=[], kb=kb, desk=desk)
+    tools = Tools(cfg, catalog=[], kb=kb, pkb=pkb, desk=desk)
     off = Config(cfg.path)
     off.set("llm.api_key", "")
-    brain = Brain(off, tools, kb=kb, desk=desk)
+    brain = Brain(off, tools, kb=kb, desk=desk, pkb=pkb)
     for text in ("你好", "2025年精品课获奖情况怎么样", "今日工作简报", "我的待办", "信息部职责分工"):
         out = brain.reply(text)
         print(f"\n[你] {text}\n[数字员工] {out[:180]}")

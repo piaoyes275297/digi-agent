@@ -13,12 +13,34 @@ from .tools import SCHEMA, Tools
 
 log = logging.getLogger("brain")
 
+# 资料库公私路由：个人材料类任务查个人资料库（工作资料库只作背景）；其余一律只查工作资料库
+PERSONAL_INTENT_RE = re.compile(
+    r"(个人(?:工作)?(?:简介|简历|总结|述职|事迹|材料|荣誉|获奖|成长|成果|业绩|档案|鉴定|自评|年度|年终)"
+    r"|我的?(?:工作)?(?:简介|简历|总结|述职|事迹|荣誉|获奖|材料|成长|成果|业绩|档案)"
+    r"|自我介绍|述职报告|述职述廉|述责述廉|职称评审申报|评职称|申报职称)")
+UNIT_MATERIAL_RE = re.compile(
+    r"(?:单位|部门|信息部|中心|学校|全区|我区|集体|科室|股室|我们部|本部门)"
+    r"[^。；\n]{0,10}(?:工作总结|年度总结|汇报|报告|计划|总结|方案|通知)")
+
+
+def is_personal_task(text: str) -> bool:
+    # 判断是不是写/查个人材料（个人简介、个人总结、述职等）；是 → 只走个人资料库
+    t = text or ""
+    if not PERSONAL_INTENT_RE.search(t):
+        return False
+    if UNIT_MATERIAL_RE.search(t):
+        # 同时出现单位材料字样时，只有去掉单位材料字样后仍明确指向个人才走个人库
+        return bool(PERSONAL_INTENT_RE.search(UNIT_MATERIAL_RE.sub(" ", t)))
+    return True
+
+
 
 class Brain:
-    def __init__(self, config, tools: Tools, kb=None, desk=None, catalog: list[dict] | None = None):
+    def __init__(self, config, tools: Tools, kb=None, desk=None, catalog: list[dict] | None = None, pkb=None):
         self.cfg = config
         self.tools = tools
         self.kb = kb
+        self.pkb = pkb if pkb is not None else getattr(tools, "pkb", None)
         self.desk = desk or tools.desk
         self.catalog = catalog or []
         self.history: list[dict] = []
@@ -34,6 +56,7 @@ class Brain:
 
     def _build_prompt(self) -> str:
         stats = self.kb.stats() if self.kb is not None else {}
+        pstats = self.pkb.stats() if self.pkb is not None else {}
         brief = ""
         try:
             brief = self.desk.work_brief()
@@ -41,7 +64,7 @@ class Brain:
             pass
         return persona.build_system_prompt(self.cfg, memory_text=self.tools.memory_text(),
                                            kb_stats=stats, brief=brief,
-                                           skills_text=skills.prompt_block())
+                                           skills_text=skills.prompt_block(), pkb_stats=pstats)
 
     def set_catalog(self, catalog: list[dict]) -> None:
         self.catalog = catalog
@@ -127,23 +150,43 @@ class Brain:
             raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
     def _context_for(self, text: str) -> str:
-        """自动 RAG：把资料库里最相关的几段塞进本轮 system，省一轮工具调用。"""
+        """自动 RAG：按公私路由资料库，把最相关的几段塞进本轮 system。"""
         if self.kb is None or len(text) < 5:
             return ""
         if re.search(r"^(你好|嗨|在吗|谢谢|哈哈|早安|晚安)", text):
             return ""
-        # 写材料/记台账等动作指令不强行塞资料；查询类才预取
         query = text
         for w in ("帮我", "请", "查一下", "查查", "搜一下", "找一下", "资料", "告诉我", "关于"):
             query = query.replace(w, " ")
+        if is_personal_task(text):
+            blocks: list[str] = []
+            if self.pkb is not None and self.pkb.available:
+                try:
+                    pblock, _hits = self.pkb.context_block(query, top_k=4, max_chars=2200)
+                except Exception:
+                    pblock = ""
+                if pblock:
+                    blocks.append("【个人资料库·预检索结果（写个人材料的依据，可引用）】\n" + pblock)
+                else:
+                    blocks.append("【个人资料库·预检索结果】个人资料库里没有检索到直接相关的内容；缺的个人事实请用【待补充】标出或先问用户，不要拿工作资料库的集体成绩来凑。")
+            else:
+                blocks.append("【个人资料库未配置】写个人材料应以个人资料库为准；目前还没配置个人资料文件夹，请提醒用户到 设置 → 资料库 → 个人资料文件夹 填写。涉及个人事实先用【待补充】标出，绝不拿工作资料库的集体成绩当个人成绩。")
+            try:
+                wblock, _hits2 = self.kb.context_block(query, top_k=3, max_chars=1500)
+            except Exception:
+                wblock = ""
+            if wblock:
+                blocks.append("【工作资料库·仅作单位背景参考（集体资料）】以下内容属于单位集体，不能直接写成个人成绩；"
+                              "只有当个人资料库里明确证明本人是负责人/牵头人/主要成员/第一作者或带领团队获得时，才可按证据写成个人贡献：\n" + wblock)
+            return "\n\n" + "\n\n".join(blocks)
         try:
             block, hits = self.kb.context_block(query, top_k=4, max_chars=2400)
         except Exception:
             return ""
         if not block:
             return ""
-        return ("\n\n【本轮资料库预检索结果】以下片段由系统按问题自动检索，可能相关也可能不对口；"
-                "引用前请核对，必要时再用 search_archive / read_document 查证：\n" + block)
+        return ("\n\n【本轮资料库预检索结果】以下片段由系统按问题自动从工作资料库（单位/集体资料）检索，可能相关也可能不对口；"
+                "引用前请核对，必要时再用 search_archive / read_document 查证（本轮未检索个人资料库，个人材料不得混入单位材料）：\n" + block)
 
     def _llm_reply(self, user_text: str, extra: str = "") -> str:
         ctx = self._context_for(user_text)
@@ -247,6 +290,10 @@ class Brain:
         return "这活儿绕的步骤有点多，我先停在这儿。可以把要求拆小一点再交给我。"
 
     # ------------------------------------------------------------ 本地指令
+
+    def _personal_missing(self) -> str:
+        return ("个人资料库还没配置，我不好拿单位的材料来充数。请到 设置 → 资料库 → 个人资料文件夹 填上你的个人资料文件夹"
+                "（个人简历、个人总结、个人荣誉、职称材料等），保存后我建好索引，再帮你写个人材料。")
 
     def _offline_reply(self, text: str) -> str:
         t = text.strip()
@@ -429,6 +476,11 @@ class Brain:
                     break
             return self.tools.dispatch("add_ledger", {"content": body, "category": cat or "日常工作"})
 
+        # 个人材料（个人简介 / 个人总结 / 述职报告）：只依据个人资料库，绝不拿单位集体成绩充数
+        m_pkind = re.search(r"(个人简介|个人简历|个人工作总结|个人年度总结|个人年终总结|个人总结|个人述职报告|个人述职|述职报告|述职述廉|自我介绍|个人事迹材料|个人事迹)", t)
+        if m_pkind and re.search(r"(写|起草|拟|出|来|生成|做|整理|帮我)", t):
+            return self._offline_draft(t, m_pkind.group(1))
+
         # 写材料（本地模板起草）
         m_kind = re.search(r"(通知|方案|工作计划|计划|工作总结|总结|汇报材料|汇报|讲话稿|讲话|发言稿|致辞|新闻稿|推文|通讯稿|材料)", t)
         if re.search(r"(写|起草|拟|出|来|生成|做)\s*(一份|一个|一篇|个|篇|份)?.*" + (m_kind.group(0) if m_kind else "____"), t) and m_kind:
@@ -555,22 +607,39 @@ class Brain:
                 self.tools.dispatch("open_url", {"target": q})
                 return f"帮你搜「{q}」了，网页开在浏览器里。"
 
-        # 查资料
+        # 查资料（公私分开：个人材料类只查个人资料库，其余只查工作资料库）
         m = re.search(r"^(?:帮我)?(?:查一下|查查|查询|查|搜一下|找一下|翻一下|资料)[：:\s]*(.+)$", t)
         q = m.group(1).strip() if m else None
         if q and self.kb is not None:
+            if is_personal_task(t) or is_personal_task(q):
+                if self.pkb is None or not self.pkb.available:
+                    return self._personal_missing()
+                ans, _hits = self.pkb.answer(q)
+                return "（依据个人资料库）" + ans
             ans, hits = self.kb.answer(q)
             return ans
         if self.kb is not None and re.search(r"(吗|呢|多少|哪些|什么|怎么样|如何|是不是|有没有|是谁|何时|什么时候|情况|进展|数据|获奖|名单|总结|计划)\s*[？?。]?$", t) and len(t) >= 5:
+            if is_personal_task(t):
+                if self.pkb is None or not self.pkb.available:
+                    return self._personal_missing()
+                ans, _hits = self.pkb.answer(t)
+                return "（依据个人资料库）" + ans
             ans, hits = self.kb.answer(t)
-            if not ans.startswith("资料库里没找到"):
+            if "没找到" not in ans.splitlines()[0]:
                 return ans
 
         # 存在 kb 时对任何较长陈述都尝试检索
         if self.kb is not None and len(t) >= 6:
-            ans, hits = self.kb.answer(t)
-            if hits:
-                return ans
+            if is_personal_task(t):
+                if self.pkb is None or not self.pkb.available:
+                    return self._personal_missing()
+                ans, hits = self.pkb.answer(t)
+                if hits:
+                    return "（依据个人资料库）" + ans
+            else:
+                ans, hits = self.kb.answer(t)
+                if hits:
+                    return ans
 
         if not self.cfg.has_llm:
             return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图、摄像头拍照。"
@@ -584,20 +653,29 @@ class Brain:
         "工作总结": "工作总结", "总结": "工作总结", "汇报材料": "汇报材料", "汇报": "汇报材料",
         "讲话稿": "讲话稿", "讲话": "讲话稿", "发言稿": "讲话稿", "致辞": "讲话稿",
         "新闻稿": "新闻稿", "推文": "新闻稿", "通讯稿": "新闻稿", "材料": "材料",
+        "个人总结": "个人总结", "个人工作总结": "个人总结", "个人年度总结": "个人总结", "个人年终总结": "个人总结",
+        "个人简介": "个人简介", "个人简历": "个人简介", "自我介绍": "个人简介",
+        "述职报告": "述职报告", "个人述职报告": "述职报告", "个人述职": "述职报告", "述职述廉": "述职报告",
+        "个人事迹材料": "个人总结", "个人事迹": "个人总结",
     }
 
     def _offline_draft(self, text: str, kind_word: str) -> str:
         kind = self._KIND_NORM.get(kind_word, kind_word)
+        personal = kind in ("个人总结", "个人简介", "述职报告")
         topic = ""
         m = re.search(r"(?:关于|围绕|就)\s*(.+?)\s*的?\s*" + re.escape(kind_word), text)
         if m:
             topic = m.group(1).strip()
         if not topic:
-            m = re.search(r"(?:写|起草|拟|出|来|生成|做)\s*(?:一份|一个|一篇|个|篇|份)?\s*(?:关于|围绕)?\s*(.+?)\s*(?:的)?\s*" + re.escape(kind_word), text)
+            m = re.search(r"(?:写|起草|拟|出|来|生成|做|整理)\s*(?:一份|一个|一篇|个|篇|份)?\s*(?:关于|围绕)?\s*(.+?)\s*(?:的)?\s*" + re.escape(kind_word), text)
             if m:
                 topic = m.group(1).strip()
         topic = re.sub(r"^(?:一份|一个|一篇|份|篇|个)?(?:关于|围绕)?", "", topic or "").strip("的 　")
-        if not topic and self.desk is not None:
+        topic = re.sub(r"^(?:我的|本人的?|我)", "", topic).strip("的 　")
+        if personal:
+            if topic in ("", "一份", "一份工作", "工作"):
+                topic = "个人工作"
+        elif not topic and self.desk is not None:
             led = self.desk.ledger()
             if led:
                 topic = led[-1]["content"][:24]

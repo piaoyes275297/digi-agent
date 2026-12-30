@@ -21,7 +21,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from .config import DEFAULT_KB_ROOT
+from .config import DEFAULT_KB_ROOT, DEFAULT_PERSONAL_KB_ROOT
 from .logs import data_dir
 
 log = logging.getLogger("kb")
@@ -31,6 +31,13 @@ META_PATH = KB_DIR / "meta.json"
 CHUNK_PATH = KB_DIR / "chunks.jsonl"
 STATS_PATH = KB_DIR / "stats.json"
 TEXT_CACHE = KB_DIR / "text_cache.json"
+
+LIB_LABELS = {"work": "工作资料库", "personal": "个人资料库"}
+
+
+def lib_dir(name: str) -> Path:
+    """每个资料库各自一套索引：工作资料库=data/kb，个人资料库=data/kb_personal，互不混库。"""
+    return KB_DIR if (name or "work") == "work" else KB_DIR.parent / f"kb_{name}"
 
 TEXT_EXTS = {".txt", ".md", ".csv", ".docx", ".pdf", ".xlsx", ".xls", ".pptx", ".html", ".htm"}
 MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".mp4", ".mp3", ".avi", ".mov", ".wav", ".swf", ".webp"}
@@ -289,9 +296,22 @@ def query_terms(query: str) -> list[str]:
 
 
 class KB:
-    def __init__(self, config=None):
+    def __init__(self, config=None, name: str = "work"):
         self.cfg = config
-        self.root = Path((config.get("kb.root", DEFAULT_KB_ROOT) if config else DEFAULT_KB_ROOT))
+        self.name = name or "work"
+        self.label = LIB_LABELS.get(self.name, self.name)
+        self.is_personal = self.name != "work"
+        if self.is_personal:
+            raw = (config.get("kb.personal_root", DEFAULT_PERSONAL_KB_ROOT) if config else DEFAULT_PERSONAL_KB_ROOT) or ""
+            raw = str(raw).strip().strip('"')
+            self.root = Path(raw) if raw else None
+        else:
+            self.root = Path((config.get("kb.root", DEFAULT_KB_ROOT) if config else DEFAULT_KB_ROOT))
+        d = lib_dir(self.name)
+        self._meta_path = d / "meta.json"
+        self._chunk_path = d / "chunks.jsonl"
+        self._stats_path = d / "stats.json"
+        self._cache_path = d / "text_cache.json"
         self.lock = threading.RLock()
         self.meta: list[dict] = []
         self.chunks: list[dict] = []
@@ -303,24 +323,31 @@ class KB:
         self._loaded = False
         self.load()
 
+    @property
+    def available(self) -> bool:
+        try:
+            return bool(self.root is not None and str(self.root) and Path(self.root).exists())
+        except Exception:
+            return False
+
     # ------------------------------------------------------------ 持久化
 
     def load(self) -> None:
         with self.lock:
-            if META_PATH.exists():
+            if self._meta_path.exists():
                 try:
-                    self.meta = json.loads(META_PATH.read_text(encoding="utf-8")).get("files", [])
+                    self.meta = json.loads(self._meta_path.read_text(encoding="utf-8")).get("files", [])
                 except Exception:
                     self.meta = []
-            if STATS_PATH.exists():
+            if self._stats_path.exists():
                 try:
-                    self.stats_data = json.loads(STATS_PATH.read_text(encoding="utf-8"))
+                    self.stats_data = json.loads(self._stats_path.read_text(encoding="utf-8"))
                 except Exception:
                     self.stats_data = {}
             self.chunks = []
-            if CHUNK_PATH.exists():
+            if self._chunk_path.exists():
                 try:
-                    with CHUNK_PATH.open(encoding="utf-8") as f:
+                    with self._chunk_path.open(encoding="utf-8") as f:
                         for line in f:
                             line = line.strip()
                             if line:
@@ -331,12 +358,12 @@ class KB:
             self._loaded = True
 
     def _write(self, meta: list[dict], chunks: list[dict], stats: dict) -> None:
-        KB_DIR.mkdir(parents=True, exist_ok=True)
-        META_PATH.write_text(json.dumps({"files": meta}, ensure_ascii=False), encoding="utf-8")
-        with CHUNK_PATH.open("w", encoding="utf-8") as f:
+        self._meta_path.parent.mkdir(parents=True, exist_ok=True)
+        self._meta_path.write_text(json.dumps({"files": meta}, ensure_ascii=False), encoding="utf-8")
+        with self._chunk_path.open("w", encoding="utf-8") as f:
             for c in chunks:
                 f.write(json.dumps(c, ensure_ascii=False) + "\n")
-        STATS_PATH.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._stats_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
         self.meta, self.chunks, self.stats_data = meta, chunks, stats
         self._postings = None
         self._loaded = True
@@ -346,7 +373,7 @@ class KB:
     def scan_files(self, progress=None) -> list[dict]:
         root = self.root
         files: list[dict] = []
-        if not root.exists():
+        if root is None or not root.exists():
             return files
         n = 0
         for dirpath, dirnames, filenames in os.walk(root):
@@ -375,14 +402,23 @@ class KB:
     def build(self, progress=None, force: bool = False) -> dict:
         """全量/增量重建。返回统计。"""
         t0 = time.time()
+        if not self.available:
+            # 根目录未配置或暂时打不开：不覆盖旧索引，只如实返回
+            old = dict(self.stats_data or {})
+            old.update({"lib": self.name, "label": self.label, "root": str(self.root or ""),
+                        "available": False, "missing": True, "seconds": 0})
+            if not old.get("files"):
+                old.update({"files": 0, "docs_total": 0, "docs_indexed": 0, "chunks": 0, "size_gb": 0,
+                            "by_year": {}, "by_ext": {}, "built_at": ""})
+            return old
         files = self.scan_files(progress)
         for i, f in enumerate(files):
             f["id"] = i
 
         cache: dict = {}
-        if TEXT_CACHE.exists() and not force:
+        if self._cache_path.exists() and not force:
             try:
-                cache = json.loads(TEXT_CACHE.read_text(encoding="utf-8"))
+                cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
             except Exception:
                 cache = {}
         # 资料根目录换了 → 旧目录的文本缓存作废（rel 路径可能重名）
@@ -427,9 +463,9 @@ class KB:
                 progress(f"解析文档 {i + 1}/{len(files)} · 已入库 {indexed} 篇")
 
         try:
-            KB_DIR.mkdir(parents=True, exist_ok=True)
+            self._meta_path.parent.mkdir(parents=True, exist_ok=True)
             new_cache["__root__"] = str(self.root)
-            TEXT_CACHE.write_text(json.dumps(new_cache, ensure_ascii=False), encoding="utf-8")
+            self._cache_path.write_text(json.dumps(new_cache, ensure_ascii=False), encoding="utf-8")
         except Exception as e:  # noqa: BLE001
             log.warning("text cache write fail: %s", e)
 
@@ -437,6 +473,7 @@ class KB:
         by_ext: Counter = Counter(f["ext"] or "无后缀" for f in files)
         total_size = sum(f["size"] for f in files)
         stats = {
+            "lib": self.name, "label": self.label,
             "root": str(self.root), "built_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "files": len(files), "docs_total": total_docs, "docs_indexed": indexed,
             "chunks": len(chunks), "size_gb": round(total_size / 2 ** 30, 1),
@@ -528,7 +565,8 @@ class KB:
             seen_text.add(sig)
             per_doc[c["rel"]] += 1
             hits.append({
-                "rel": c["rel"], "name": c["name"], "path": str(self.root / c["rel"]),
+                "rel": c["rel"], "name": c["name"], "lib": self.name,
+                "path": str(self.root / c["rel"]) if self.root is not None else c["rel"],
                 "year": c.get("year", ""), "cat": c.get("cat", ""), "title": c.get("title", ""),
                 "score": round(s, 3), "text": c["text"], "snippet": self._snippet(c["text"], terms),
             })
@@ -571,6 +609,8 @@ class KB:
         parts = [c["text"] for c in self.chunks if c["rel"] == rel]
         if parts:
             return "\n".join(parts)[:max_chars]
+        if self.root is None:
+            return ""
         p = self.root / rel
         if p.exists() and p.suffix.lower() in TEXT_EXTS:
             return extract_text(p)[:max_chars]
@@ -582,10 +622,15 @@ class KB:
         return files[:limit]
 
     def stats(self) -> dict:
+        base = {"lib": self.name, "label": self.label, "root": str(self.root or ""), "available": self.available}
         if not self.stats_data:
-            return {"files": len(self.meta), "docs_indexed": len({c["rel"] for c in self.chunks}),
-                    "chunks": len(self.chunks), "by_year": {}, "root": str(self.root)}
-        return self.stats_data
+            out = {"files": len(self.meta), "docs_indexed": len({c["rel"] for c in self.chunks}),
+                   "chunks": len(self.chunks), "by_year": {}}
+            out.update(base)
+            return out
+        out = dict(self.stats_data)
+        out.update(base)
+        return out
 
     # ------------------------------------------------------------ 问答（离线抽取式）
 
@@ -595,9 +640,10 @@ class KB:
             return "", []
         blocks = []
         used = 0
+        tag = "个人资料" if self.is_personal else "资料"
         for i, h in enumerate(hits):
             body = h["text"].strip().replace("\n", " ")
-            block = f"[资料{i + 1}]《{h['name']}》（{h['year']} · {h['cat']}）\n{body[:680]}"
+            block = f"[{tag}{i + 1}]《{h['name']}》（{h['year']} · {h['cat']}）\n{body[:680]}"
             if used + len(block) > max_chars:
                 break
             blocks.append(block)
@@ -611,16 +657,16 @@ class KB:
             kw = re.sub(r"(请问|帮我|查一下|查查|找一下|资料|关于|有哪些|是什么|怎么样)", "", question).strip()
             files = self.find_files(kw, limit=8) if kw else []
             if files:
-                lines = ["资料库里没有直接讲到这个的正文，但找到了这些相关文件："]
+                lines = [f"{self.label}里没有直接讲到这个的正文，但找到了这些相关文件："]
                 for f in files:
                     lines.append(f"• {f['name']}（{f['year']} · {f['cat']}）")
                 return "\n".join(lines), []
-            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
+            return f"{self.label}里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
         terms = query_terms(question)
         result_intent = any(k in question for k in ("情况", "怎么样", "多少", "进展", "成果", "成绩", "做了", "完成", "总结", "亮点", "数据"))
         duty_intent = any(k in question for k in ("职责", "分工", "谁负责", "人员", "谁"))
         if not hits:
-            return "资料库里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
+            return f"{self.label}里没找到相关的内容。换个关键词，或者告诉我年份/部门/活动名，我再翻一遍。", []
         if result_intent:
             extra = self.search(question, top_k=6, name_any=("总结", "报告", "汇总", "名单", "统计", "流水", "情况", "计划"))
             if extra:
@@ -671,12 +717,12 @@ class KB:
         cands.sort(key=lambda x: -x[0])
         lines = []
         if cands:
-            lines.append("根据资料库，相关情况如下：")
+            lines.append(f"根据{self.label}，相关情况如下：")
             for _, s, src in cands[:4]:
                 lines.append(f"• {s}（来源：{src}）")
         else:
             top = hits[0]
-            lines.append(f"资料库里最相关的是《{top['name']}》，内容提到：{top['snippet']}")
+            lines.append(f"{self.label}里最相关的是《{top['name']}》，内容提到：{top['snippet']}")
         lines.append("")
         lines.append("参考来源：")
         for i, h in enumerate(hits[:3]):
@@ -686,3 +732,7 @@ class KB:
 
 def default_kb(config=None) -> KB:
     return KB(config)
+
+
+def default_personal_kb(config=None) -> KB:
+    return KB(config, "personal")
