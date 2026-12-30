@@ -214,6 +214,10 @@ SCHEMA: list[dict] = [
     _fn("search_files", "按文件名在用户目录、工作区和资料库中找文件。",
         {"query": {"type": "string", "description": "文件名关键词"}, "root": {"type": "string", "description": "搜索起点，可空"}}, ["query"]),
     _fn("screenshot", "截取整个屏幕并存成图片，然后打开给用户看。", {}),
+    _fn("camera_snapshot", "打开电脑摄像头（默认第一个）拍一张照片，保存成图片并在界面弹出图片卡片；适合用户说「拍张照」「用摄像头看看」「打开摄像头拍一张」等任务。",
+        {"camera": {"type": "integer", "description": "摄像头编号，默认 0（第一个摄像头）"},
+         "width": {"type": "integer", "description": "照片宽度，默认 1280"},
+         "height": {"type": "integer", "description": "照片高度，默认 720"}}),
     _fn("type_text", "把一段文字输入到当前获得焦点的窗口里。", {"text": {"type": "string", "description": "要输入的文字"}}, ["text"]),
     _fn("press_hotkey", "按一次组合键，例如 ctrl+s、alt+tab、win+d、ctrl+shift+esc。",
         {"keys": {"type": "string", "description": "组合键，用 + 连接"}}, ["keys"]),
@@ -1120,6 +1124,19 @@ class Tools:
         except Exception:
             pass
         return f"截好了，存在 {out}"
+
+    def _t_camera_snapshot(self, camera: int = 0, width: int = 1280, height: int = 720) -> str:
+        from . import camera as camera_mod
+        try:
+            shot = camera_mod.snapshot(camera=camera, width=width, height=height)
+        except camera_mod.CameraError as e:
+            return str(e)
+        p = Path(shot["path"])
+        self.outputs.append({"kind": "camera", "title": p.name, "path": str(p),
+                             "sub": f"摄像头抓拍 · {shot['width']}×{shot['height']}"})
+        return (f"用摄像头拍好一张照片：{p}（宽 {shot['width']} × 高 {shot['height']}）。"
+                "照片已保存，界面下方会弹出图片卡片，用户点开就能看。"
+                "如果这轮是微信指令、需要把照片发回文件传输助手，再调用 wechat_send_file 传这个路径。")
 
     def _t_type_text(self, text: str = "") -> str:
         if not text:

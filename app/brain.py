@@ -455,6 +455,14 @@ class Brain:
             ans, _ = self.kb.answer(t) if self.kb is not None else ("", [])
             return ans
 
+        # 桌面：摄像头拍照（放在「截图」前面，避免「摄像头截图」被当成屏幕截图）
+        if re.search(r"(拍照|拍张照|拍个照|拍一张照?|拍照片|拍个照片|用摄像头|开摄像头|打开摄像头|摄像头看看|摄像头拍|摄像头截图|camera_snapshot)", low) \
+                and not re.search(r"(不拍|别拍|不用拍|关掉摄像|关闭摄像)", low):
+            r = self.tools.dispatch("camera_snapshot", {})
+            if "拍好" in r:
+                return "拍好了，照片在下面，点图片卡片就能看。"
+            return r
+
         # 桌面：截图
         if re.search(r"(截图|截屏|屏幕)?(截|抓)个?(图|屏)|screenshot", low):
             r = self.tools.dispatch("screenshot", {})
@@ -565,7 +573,7 @@ class Brain:
                 return ans
 
         if not self.cfg.has_llm:
-            return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图。"
+            return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图、摄像头拍照。"
                     "复杂一点的对话，到设置里把 API Key 填上就好；或者换个说法，比如「查一下2026年精品课获奖情况」。")
         return persona.pick(persona.CANNOT)
 

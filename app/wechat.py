@@ -37,6 +37,8 @@ WX_EXES = ("weixin.exe", "wechat.exe")
 # 会当作「结果文件」发回微信的扩展名：Word / Excel / PPT / PDF / 压缩包 / CSV
 WX_SEND_EXT = {".docx", ".doc", ".wps", ".xlsx", ".xls", ".et", ".pptx", ".ppt", ".dps",
                ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".csv"}
+# 摄像头抓拍的照片（产出卡片 kind=camera）也要当作结果文件发回微信
+CAMERA_SHOT_EXT = {".jpg", ".jpeg", ".png", ".bmp"}
 
 C_TEXT = 50020
 C_EDIT = 50004
@@ -1380,7 +1382,7 @@ WX_FILE_MAX = 20
 
 
 def deliverable_files(outputs: list[dict] | None, already_sent=()) -> list[str]:
-    """从本轮产出卡片里挑出要发回微信的结果文件：Word / Excel / PPT / PDF / 压缩包等（存在且没发过）。"""
+    """从本轮产出卡片里挑出要发回微信的结果文件：Word / Excel / PPT / PDF / 压缩包等，以及摄像头抓拍的照片（存在且没发过）。"""
     sent = {os.path.normcase(os.path.abspath(p)) for p in (already_sent or []) if p}
     out: list[str] = []
     for c in outputs or []:
@@ -1390,7 +1392,9 @@ def deliverable_files(outputs: list[dict] | None, already_sent=()) -> list[str]:
         ap = os.path.abspath(p)
         if not os.path.isfile(ap):
             continue
-        if os.path.splitext(ap)[1].lower() not in WX_SEND_EXT:
+        ext = os.path.splitext(ap)[1].lower()
+        kind = str((c or {}).get("kind") or "")
+        if ext not in WX_SEND_EXT and not (kind == "camera" and ext in CAMERA_SHOT_EXT):
             continue
         if os.path.normcase(ap) in sent:
             continue

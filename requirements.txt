@@ -11,3 +11,5 @@ PyMuPDF>=1.24.0
 python-pptx>=0.6.23
 pillow>=10.0.0
 comtypes>=1.4.0
+# camera snapshots (camera_snapshot tool); keep <4.11 for 32-bit Windows wheels
+opencv-python-headless>=4.8.0,<4.11
