@@ -377,6 +377,7 @@ version: 1.0.0
 ## 常见问题
 
 - **双击没反应 / 打不开**：先跑 `安装.bat`，再看 `data\agent.log` 最后几行；确认脚本里的 Python 路径存在（`启动数字员工.vbs`、`安装.bat`、`重建资料索引.bat` 默认先找 `.venv`、`D:\Program Files\Python\Python311`、`C:\Python311`，再找 PATH 里的 `python`）。
+- **安装.bat 装依赖失败 / 一直重试超时**：脚本已内置镜像加速，会按 清华 → 阿里云 → 腾讯云 → 官方源 依次尝试，`Connection to pypi.org timed out` 只是官方源连不上，等它自动换国内镜像即可。若最后仍失败：① 检查这台电脑能否上网（浏览器打开任意网页）；② 手动指定镜像重跑：`python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt`；③ 若报 `UnicodeDecodeError: 'gbk' codec` 是旧版 pip 读中文清单的问题，本包 `requirements.txt` 已改为纯英文，如仍出现先执行 `python -m pip install -U pip` 再装。
 - **双击 vbs 弹「Windows Script Host / 无效字符 800A0408」**：`.vbs` 被存成了 UTF-8（无 BOM），wscript 按 ANSI 读中文会乱码断句。仓库里的两个 `.vbs` 已存为 **UTF-16 LE（带 BOM）**，`.bat` 存为 **GBK（ANSI）**；以后改脚本请保持这两种编码，别用 UTF-8 覆写。
 - **回答不准 / 找不到**：换个更具体的说法（加年份、活动名、学校名），或右键重建索引；扫描件 pdf 与老 `.doc` 抽不出正文，只能按文件名找。
 - **它回「这活儿绕的步骤有点多，我先停在这儿」**：这不是拒绝，而是单次任务的步数预算用完了（`llm.max_rounds` 默认 28 轮、`llm.max_tool_calls` 默认 40 次）。真的用完会强制不带工具再问一次，让它交代「已做完什么、还差什么」。可在 `data\config.json` 的 `llm` 里调大。
