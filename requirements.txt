@@ -1,5 +1,6 @@
-# 数字员工 运行依赖
-# 运行环境：Python 3.11（需要 tkinter）  D:\Program Files\Python\Python311
+# DIGI Agent (Fangfang) runtime dependencies
+# Python 3.11 with tkinter (e.g. D:/Program Files/Python/Python311)
+# NOTE: keep this file pure ASCII so every pip version on any locale can read it.
 edge-tts>=6.1.0
 python-docx>=1.1.0
 openpyxl>=3.1.0
@@ -9,4 +10,4 @@ xlrd>=2.0.1
 PyMuPDF>=1.24.0
 python-pptx>=0.6.23
 pillow>=10.0.0
-comtypes>=1.4.0        # 微信文件传输助手：Windows UI Automation（UIA）读/发消息
+comtypes>=1.4.0
