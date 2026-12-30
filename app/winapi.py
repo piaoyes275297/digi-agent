@@ -36,6 +36,16 @@ def enable_dpi_awareness() -> bool:
         return False
 
 
+def set_app_user_model_id(app_id: str = "DigiAgent.Desktop") -> bool:
+    """给进程一个独立的 AppUserModelID，任务栏才会用窗口自己的图标而不是 pythonw.exe 的图标。"""
+    try:
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wt.LPCWSTR]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        return shell32.SetCurrentProcessExplicitAppUserModelID(app_id) == 0
+    except Exception:
+        return False
+
+
 def dpi_scale(root=None) -> float:
     """返回 1.0 / 1.25 / 1.5 这类缩放比。"""
     try:

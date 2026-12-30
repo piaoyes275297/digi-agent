@@ -39,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv[1:]
     setup_logging("-v" in argv)
     winapi.enable_dpi_awareness()
+    winapi.set_app_user_model_id()  # 任务栏图标用窗口图标（DIGI 字母标），不显示 pythonw 默认图标
 
     if "--selftest" in argv:
         return selftest()
