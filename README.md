@@ -12,9 +12,9 @@
 
 ## 演示视频
 
-**[▶ 观看功能介绍视频（约 89 秒）](https://github.com/piaoyes275297/digi-agent/releases/download/v1.0.0/digi-agent-intro.mp4)**
+**[▶ 观看功能介绍视频（约 91 秒）](https://github.com/piaoyes275297/digi-agent/releases/download/v1.3.9/digi-agent-intro.mp4)**
 
-视频为真实运行录屏剪辑：自主觉醒 → 查资料带出处 → 写材料自动成稿 → 桌面跑腿 → 工作邮件 → 自动填表。
+视频为真实运行录屏剪辑，8 个真实场景：自主觉醒 → 写材料自动成稿 → 整理归类 → 工作邮件 → 自动填表 → 播放音乐 → 安装技能 → 定时任务。
 
 ## 功能一览
 
