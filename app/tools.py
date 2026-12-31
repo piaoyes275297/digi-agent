@@ -222,10 +222,14 @@ SCHEMA: list[dict] = [
     _fn("search_files", "按文件名在用户目录、工作区和资料库中找文件。",
         {"query": {"type": "string", "description": "文件名关键词"}, "root": {"type": "string", "description": "搜索起点，可空"}}, ["query"]),
     _fn("screenshot", "截取整个屏幕并存成图片，然后打开给用户看。", {}),
-    _fn("camera_snapshot", "打开电脑摄像头（默认第一个）拍一张照片，保存成图片并在界面弹出图片卡片；适合用户说「拍张照」「用摄像头看看」「打开摄像头拍一张」等任务。",
+    _fn("camera_snapshot", "打开电脑摄像头（默认第一个）拍一张照片，保存成图片并在界面弹出图片卡片；默认同时识别画面内容（看图模型），可直接回答「你看到什么 / 摄像头里有什么」。适合用户说「拍张照」「用摄像头看看」「打开摄像头拍一张」「打开摄像头看看你看到什么」等任务；用户只是要拍照发图时可传 analyze=false。",
         {"camera": {"type": "integer", "description": "摄像头编号，默认 0（第一个摄像头）"},
          "width": {"type": "integer", "description": "照片宽度，默认 1280"},
-         "height": {"type": "integer", "description": "照片高度，默认 720"}}),
+         "height": {"type": "integer", "description": "照片高度，默认 720"},
+         "analyze": {"type": "boolean", "description": "是否同时识别画面内容，默认 true；用户问「看到什么 / 看看是什么 / 图里有什么」必须保持 true"}}),
+    _fn("describe_image", "识别一张本地图片的内容（摄像头拍的照片、截图、保存的图片都行）：画面里有什么、在做什么、图里有哪些文字。用户问「看看这张图 / 这张照片里是什么 / 帮我认一下 / 图里写了什么字」时用；也可以查看摄像头刚拍的照片。",
+        {"path": {"type": "string", "description": "图片文件路径（jpg/png/bmp/webp 等）"},
+         "question": {"type": "string", "description": "可选：用户特别想知道什么，如「图里有几个人」「写了什么字」"}}, ["path"]),
     _fn("type_text", "把一段文字输入到当前获得焦点的窗口里。", {"text": {"type": "string", "description": "要输入的文字"}}, ["text"]),
     _fn("press_hotkey", "按一次组合键，例如 ctrl+s、alt+tab、win+d、ctrl+shift+esc。",
         {"keys": {"type": "string", "description": "组合键，用 + 连接"}}, ["keys"]),
@@ -1196,7 +1200,8 @@ class Tools:
             pass
         return f"截好了，存在 {out}"
 
-    def _t_camera_snapshot(self, camera: int = 0, width: int = 1280, height: int = 720) -> str:
+    def _t_camera_snapshot(self, camera: int = 0, width: int = 1280, height: int = 720,
+                           analyze: bool = True) -> str:
         from . import camera as camera_mod
         try:
             shot = camera_mod.snapshot(camera=camera, width=width, height=height)
@@ -1205,9 +1210,35 @@ class Tools:
         p = Path(shot["path"])
         self.outputs.append({"kind": "camera", "title": p.name, "path": str(p),
                              "sub": f"摄像头抓拍 · {shot['width']}×{shot['height']}"})
-        return (f"用摄像头拍好一张照片：{p}（宽 {shot['width']} × 高 {shot['height']}）。"
-                "照片已保存，界面下方会弹出图片卡片，用户点开就能看。"
-                "如果这轮是微信指令、需要把照片发回文件传输助手，再调用 wechat_send_file 传这个路径。")
+        base = (f"用摄像头拍好一张照片：{p}（宽 {shot['width']} × 高 {shot['height']}）。"
+                "照片已保存，界面下方会弹出图片卡片，用户点开就能看。")
+        if not analyze:
+            return (base + " 用户这次没要求识别画面内容。"
+                    "如果用户接着问画面里有什么，再调用 describe_image(path=...) 看这张图。")
+        try:
+            from . import vision as vision_mod
+            desc = vision_mod.describe(self.cfg, p)
+        except Exception as e:  # noqa: BLE001
+            msg = " ".join(str(e).split())
+            return (base + f"\n画面识别没成功：{msg}\n"
+                    "（请如实告诉用户：照片拍好了、就在下面的图片卡片里，但画面内容这次没认出来，原因如上；绝不编造画面内容。"
+                    "如果这轮是微信指令、需要把照片发回文件传输助手，再调用 wechat_send_file 传这个路径。）")
+        return (base + "\n画面内容（视觉模型识别）：\n" + desc + "\n"
+                "（回答用户时直接依据这段画面内容；看不清的细节别编。"
+                "如果这轮是微信指令、需要把照片发回文件传输助手，再调用 wechat_send_file 传这个路径。）")
+
+    def _t_describe_image(self, path: str = "", question: str = "") -> str:
+        if not (path or "").strip():
+            return "要识别哪张图片？请给出图片文件的路径。"
+        p = self._rel_or_abs(path.strip().strip('"'))
+        if not p.is_file():
+            return f"找不到图片：{p}"
+        try:
+            from . import vision as vision_mod
+            desc = vision_mod.describe(self.cfg, p, question=question or "")
+        except Exception as e:  # noqa: BLE001
+            return f"图片识别没成功：{' '.join(str(e).split())}"
+        return "图片内容（视觉模型识别）：\n" + desc + "\n（依据这段识别结果回答用户，看不清的细节别编。）"
 
     def _t_type_text(self, text: str = "") -> str:
         if not text:

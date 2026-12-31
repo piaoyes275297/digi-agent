@@ -35,6 +35,13 @@ DEFAULTS: dict[str, Any] = {
         "max_tool_calls": 40,
         "timeout": 180,
     },
+    "vision": {
+        "base_url": "",        # 看图识图（视觉模型）：三项留空 = 沿用上面 llm 的地址 / Key / 模型
+        "api_key": "",
+        "model": "",
+        "timeout": 60,
+        "prompt": "",          # 可选：自定义默认看图提示词
+    },
     "voice": {
         "engine": "volc",
         "voice": "zh-TW-HsiaoChenNeural",

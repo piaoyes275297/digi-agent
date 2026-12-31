@@ -2116,6 +2116,13 @@ class AgentApp:
         model_e = field("模型", self.cfg.get("llm.model", "deepseek-chat"))
         key_e = field("API Key（sk-...）", self.cfg.get("llm.api_key", ""), show="•")
 
+        section("看图识图（视觉模型）")
+        vis_base_e = field("接口地址（留空 = 沿用上面「大脑」的 API 地址）", self.cfg.get("vision.base_url", ""))
+        vis_model_e = field("模型（留空 = 沿用上面「大脑」的模型）", self.cfg.get("vision.model", ""))
+        vis_key_e = field("API Key（留空 = 沿用上面「大脑」的 Key）", self.cfg.get("vision.api_key", ""), show="•")
+        tk.Label(body, text="拍照后识别画面内容（「你看到什么」「这张图里是什么」）需要一个能看图的模型。常用选择：通义千问 VL（接口 https://dashscope.aliyuncs.com/compatible-mode/v1，模型 qwen-vl-max 或 qwen-vl-plus）；智谱 GLM-4V（https://open.bigmodel.cn/api/paas/v4，模型 glm-4v-flash 免费或 glm-4v-plus）；火山方舟豆包视觉（https://ark.cn-beijing.volces.com/api/v3，模型填视觉模型名或接入点 ID）；硅基流动（https://api.siliconflow.cn/v1）；本地 Ollama（http://localhost:11434/v1，模型如 qwen2.5vl）。三项都留空时会拿上面的「大脑」模型试，只有它本身支持看图才行。",
+                 bg=BG, fg=MUTED, font=self.font_small, wraplength=520, justify="left").pack(anchor="w", padx=18, pady=(0, 3))
+
         section("声音")
         eng_row = tk.Frame(body, bg=BG)
         eng_row.pack(fill="x", padx=18, pady=(2, 4))
@@ -2685,6 +2692,9 @@ class AgentApp:
             self.cfg.set("llm.base_url", base_e.get().strip())
             self.cfg.set("llm.model", model_e.get().strip() or "deepseek-chat")
             self.cfg.set("llm.api_key", key_e.get().strip())
+            self.cfg.set("vision.base_url", vis_base_e.get().strip())
+            self.cfg.set("vision.model", vis_model_e.get().strip())
+            self.cfg.set("vision.api_key", vis_key_e.get().strip())
             self.cfg.set("kb.root", kb_new)
             self.cfg.set("kb.personal_root", pkb_new)
             apply_voice_fields()

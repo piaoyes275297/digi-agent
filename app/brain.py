@@ -510,9 +510,17 @@ class Brain:
         # 桌面：摄像头拍照（放在「截图」前面，避免「摄像头截图」被当成屏幕截图）
         if re.search(r"(拍照|拍张照|拍个照|拍一张照?|拍照片|拍个照片|用摄像头|开摄像头|打开摄像头|摄像头看看|摄像头拍|摄像头截图|camera_snapshot)", low) \
                 and not re.search(r"(不拍|别拍|不用拍|关掉摄像|关闭摄像)", low):
-            r = self.tools.dispatch("camera_snapshot", {})
+            want_look = bool(re.search(r"(看看|看到|看见|什么|啥|是谁|谁|认识|识别|内容|写着|写了|文字|读)", t))
+            r = self.tools.dispatch("camera_snapshot", {"analyze": want_look})
             if "拍好" in r:
-                return "拍好了，照片在下面，点图片卡片就能看。"
+                head = "拍好了，照片在下面，点图片卡片就能看。"
+                m_desc = re.search(r"画面内容（视觉模型识别）：\n(.+?)(?:\n（|$)", r, re.S)
+                if m_desc:
+                    return head + "\n画面里：" + m_desc.group(1).strip()
+                m_err = re.search(r"画面识别没成功：([^\n]+)", r)
+                if m_err:
+                    return head + "\n不过画面内容没认出来：" + m_err.group(1).strip()
+                return head
             return r
 
         # 桌面：截图
@@ -642,7 +650,7 @@ class Brain:
                     return ans
 
         if not self.cfg.has_llm:
-            return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图、摄像头拍照。"
+            return ("我现在的思路是本地模式：能查资料库、写材料初稿、记台账、排待办、看简报，也能开关程序、截图、摄像头拍照并识别画面内容。"
                     "复杂一点的对话，到设置里把 API Key 填上就好；或者换个说法，比如「查一下2026年精品课获奖情况」。")
         return persona.pick(persona.CANNOT)
 
