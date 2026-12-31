@@ -72,6 +72,27 @@ DOWNLOAD_TIMEOUT = 60                # 下载更新包的读取超时（秒）
 SKIP_TOP = {"data", "output", ".git", ".venv", "venv", "__pycache__", ".idea", ".vscode", ".workbuddy"}
 SKIP_FILE_PATTERNS = ("*.pyc", "*.pyo", ".DS_Store", "Thumbs.db", "desktop.ini")
 
+# 旧版本留下、后来改名的文件：同目录里新名字的文件已经在了，就把旧名字的删掉
+LEGACY_RENAMES = {"安装依赖.bat": "安装.bat"}
+
+
+def cleanup_legacy(root: str | Path | None = None) -> list[str]:
+    """清理改名前的旧文件（如 安装.bat → 安装依赖.bat）。
+    只有新文件确实存在才删旧文件；删不掉（被占用等）也不影响启动，返回删掉的文件名列表。"""
+    base = Path(root) if root else ROOT
+    removed: list[str] = []
+    for new_name, old_name in LEGACY_RENAMES.items():
+        old = base / old_name
+        try:
+            if (base / new_name).is_file() and old.is_file():
+                old.unlink()
+                removed.append(old_name)
+                _log(f"已清理改名前的旧文件：{old_name}（现名 {new_name}）")
+        except Exception:  # noqa: BLE001
+            pass
+    return removed
+
+
 HELPER_NAME = "_restart_update.py"
 
 
@@ -563,6 +584,7 @@ def apply_pending(root: str | Path | None = None) -> dict:
     """
     global VERSION
     target = Path(root) if root else ROOT
+    cleanup_legacy(target)  # 改名前的旧文件（安装.bat）顺手清掉，无论这次有没有待应用的更新
     info = pending_info()
     if not info:
         return {"applied": False, "reason": "none"}
@@ -588,6 +610,7 @@ def apply_pending(root: str | Path | None = None) -> dict:
             except Exception:
                 pass
             _log(f"更新完成：v{from_ver} → v{ver}（覆盖 {res.get('updated', 0)} 个文件，新增 {res.get('added', 0)} 个）")
+            cleanup_legacy(target)
             return {"applied": True, "version": ver, "from": from_ver,
                     "updated": res.get("updated", 0), "added": res.get("added", 0)}
         # 失败：丢掉这次暂存，下次启动重新检查下载，避免反复重启

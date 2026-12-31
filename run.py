@@ -10,6 +10,7 @@ try:  # 上次下载好的新版本：进界面之前静默换上
     from app import updater
 
     updater.apply_pending()
+    updater.cleanup_legacy()  # 改名前的旧文件（安装.bat）有新文件在就删掉
 except Exception:
     pass
 

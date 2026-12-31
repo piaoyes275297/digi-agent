@@ -44,6 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     if "--selftest" in argv:
         return selftest()
 
+    try:  # 手动 python -m app.main 启动时也清一下改名前的旧文件
+        updater.cleanup_legacy()
+    except Exception:
+        pass
+
     if not winapi.single_instance():
         log.info("已有实例在跑，把窗口叫到前面")
         _name = Config().get("agent_name", "") or DEFAULT_AGENT_NAME
