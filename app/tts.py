@@ -43,7 +43,7 @@ EDGE_VOICES: list[tuple[str, str]] = [
 ]
 
 # 火山引擎（豆包）音色：小智用的就是这套
-# 名字里带 uranus 的走 2.0 接口（resource seed-tts-2.0），moon_bigtts 走 1.0（service_type.10029）
+# 名字里带 uranus 的走 2.0 模型（resource seed-tts-2.0）；moon_bigtts 走 1.0 模型（seed-tts-1.0，需在控制台另行开通）
 VOLC_VOICES: list[tuple[str, str]] = [
     # ---- 语音合成 2.0（seed-tts-2.0）----
     ("zh_female_xiaohe_uranus_bigtts", "2.0 · 小何（女声，最接近湾湾小何）"),
@@ -55,22 +55,19 @@ VOLC_VOICES: list[tuple[str, str]] = [
     ("zh_female_gaolengyujie_uranus_bigtts", "2.0 · 高冷御姐"),
     ("zh_male_m191_uranus_bigtts", "2.0 · 云舟（男声）"),
     # ---- 语音合成 1.0 大模型（volc.service_type.10029）----
-    ("zh_female_wanwanxiaohe_moon_bigtts", "1.0 · 湾湾小何（台湾腔，小智招牌）"),
-    ("zh_female_shuangkuaisisi_moon_bigtts", "1.0 · 爽快思思"),
-    # ---- 普通版 ----
-    ("BV001_streaming", "普通版 · 通用女声（便宜）"),
+    ("zh_female_wanwanxiaohe_moon_bigtts", "1.0 · 湾湾小何（台湾腔，需开通 1.0 模型）"),
+    ("zh_female_shuangkuaisisi_moon_bigtts", "1.0 · 爽快思思（需开通 1.0 模型）"),
 ]
 
 ENGINES: list[tuple[str, str]] = [
     ("edge", "Edge 神经语音（免费 · 要联网）"),
-    ("volc", "火山引擎豆包（小智同款 · 要 AppID + Token）"),
+    ("volc", "火山引擎豆包（小智同款 · 要 API Key）"),
     ("sapi", "Windows 本地语音（离线兜底）"),
 ]
 
-VOLC_URL = "https://openspeech.bytedance.com/api/v1/tts"
 VOLC_V3_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
-VOLC_V3_RESOURCE = "seed-tts-2.0"
-VOLC_V1_RESOURCE = "volc.service_type.10029"
+VOLC_RES_20 = "seed-tts-2.0"     # 豆包语音合成模型 2.0（*_uranus_bigtts 音色）
+VOLC_RES_10 = "seed-tts-1.0"     # 豆包语音合成模型 1.0（*_moon_bigtts 音色，需另行开通）
 
 
 _EMOJI_RE = re.compile(
@@ -233,7 +230,7 @@ class Speaker:
         volc = v.get("volc", {}) or {}
         raw = "|".join(str(x) for x in (
             text, engine, v.get("voice"), v.get("rate"), v.get("pitch"), v.get("volume"),
-            volc.get("voice"), volc.get("cluster"),
+            volc.get("voice"), volc.get("resource_id"),
         ))
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -288,49 +285,32 @@ class Speaker:
             raise RuntimeError("合成结果为空")
         return str(out)
 
-    # ---------------------------------------------------------------- 火山引擎（小智同款）
-
-    @staticmethod
-    def _ratio_from_rate(rate: str) -> float:
-        try:
-            pct = float(str(rate).replace("%", "").replace("+", "") or 0)
-        except ValueError:
-            pct = 0.0
-        return max(0.2, min(3.0, 1.0 + pct / 100.0))
-
-    @staticmethod
-    def _pitch_ratio(pitch: str) -> float:
-        try:
-            hz = float(str(pitch).replace("Hz", "").replace("+", "") or 0)
-        except ValueError:
-            hz = 0.0
-        return max(0.1, min(3.0, 1.0 + hz / 100.0))
+    # ---------------------------------------------------------------- 火山引擎（豆包 · 新版 API Key 鉴权）
 
     def _volc(self, text: str, out: Path) -> str:
-        """按音色自动选接口：2.0 音色（uranus）走 v3，其余走 v1。"""
+        """新版控制台只用 API Key 鉴权：X-Api-Key + X-Api-Resource-Id，走 v3 单向流式接口。"""
         v = self.cfg.get("voice.volc", {}) or {}
-        appid = str(v.get("appid", "")).strip()
-        token = str(v.get("access_token", "")).strip()
+        api_key = str(v.get("api_key", "")).strip()
         voice_type = str(v.get("voice") or VOLC_VOICES[0][0]).strip()
-        if not appid or not token:
-            raise RuntimeError("火山引擎的 appid / access_token 还没填")
+        if not api_key:
+            raise RuntimeError("火山引擎（豆包语音）的 API Key 还没填：新版控制台 → API Key 管理 复制一个填上")
         resource = str(v.get("resource_id") or "").strip()
         if not resource:
-            resource = VOLC_V3_RESOURCE if "uranus" in voice_type else VOLC_V1_RESOURCE
-        if resource == VOLC_V3_RESOURCE:
-            return self._volc_v3(text, out, appid, token, voice_type)
-        return self._volc_v1(text, out, appid, token, voice_type)
+            # 2.0 音色（*_uranus_bigtts）走 seed-tts-2.0；其余（1.0 / *moon_bigtts）走 seed-tts-1.0
+            resource = VOLC_RES_20 if "uranus" in voice_type else VOLC_RES_10
+        return self._volc_v3(text, out, api_key, voice_type, resource)
 
     @staticmethod
-    def _v3_msg(code, message: str, voice: str) -> str:
+    def _v3_msg(code, message: str, voice: str, resource: str) -> str:
         if code == 55000000:
-            return f"音色「{voice}」和 2.0 接口不匹配（2.0 音色一般以 _uranus_bigtts 结尾）"
+            return f"音色「{voice}」和所选模型不匹配（2.0 音色一般以 _uranus_bigtts 结尾；1.0 音色用 seed-tts-1.0）"
         if code == 45000030:
-            return "这个 appid 没被授权「语音合成 2.0」（seed-tts-2.0）"
-        return f"火山引擎 2.0 报错 {code}：{message}"
+            return (f"这个 API Key 所在项目还没开通「{resource}」对应的语音合成模型"
+                    "（去新版控制台 → 开通管理 开通对应模型，并确认音色与模型版本匹配）")
+        return f"火山引擎报错 {code}：{message}"
 
-    def _volc_v3(self, text: str, out: Path, appid: str, token: str, voice_type: str) -> str:
-        """语音合成 2.0：HTTP 单向流式，返回若干行 JSON，音频在 data(base64)。"""
+    def _volc_v3(self, text: str, out: Path, api_key: str, voice_type: str, resource: str) -> str:
+        """语音合成 2.0 / 1.0：新版 API Key 鉴权，HTTP 单向流式，返回若干行 JSON，音频在 data(base64)。"""
         try:
             rate_pct = int(float(str(self.cfg.get("voice.rate", "+0%"))
                                  .replace("%", "").replace("+", "") or 0))
@@ -352,9 +332,8 @@ class Speaker:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(VOLC_V3_URL, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
-        req.add_header("X-Api-App-Id", appid)
-        req.add_header("X-Api-Access-Key", token)
-        req.add_header("X-Api-Resource-Id", VOLC_V3_RESOURCE)
+        req.add_header("X-Api-Key", api_key)
+        req.add_header("X-Api-Resource-Id", resource)
         req.add_header("X-Api-Request-Id", str(uuid.uuid4()))
 
         audio = bytearray()
@@ -371,7 +350,7 @@ class Speaker:
                     code = obj.get("code", 0)
                     # 0 = 正常分片；20000000 = 流结束（message 就是 "OK"）
                     if code not in (0, None, 20000000):
-                        raise RuntimeError(self._v3_msg(code, obj.get("message", ""), voice_type))
+                        raise RuntimeError(self._v3_msg(code, obj.get("message", ""), voice_type, resource))
                     chunk = obj.get("data")
                     if chunk:
                         audio.extend(base64.b64decode(chunk))
@@ -379,91 +358,28 @@ class Speaker:
                         break
         except urllib.error.HTTPError as e:
             detail = ""
+            hcode = None
             try:
                 j = json.loads(e.read().decode("utf-8", "replace"))
-                detail = (j.get("header") or {}).get("message") or j.get("message") or ""
+                h = j.get("header") or {}
+                detail = h.get("message") or j.get("message") or ""
+                hcode = h.get("code") if isinstance(h, dict) else None
             except Exception:
                 pass
-            if e.code == 403:
-                raise RuntimeError(f"这个 appid 没被授权「语音合成 2.0」{detail}") from e
-            if e.code == 401:
-                raise RuntimeError("appid / access_token 不对") from e
-            raise RuntimeError(f"火山引擎 2.0 HTTP {e.code}{detail}") from e
+            if e.code in (401, 403):
+                if hcode == 45000030 or "45000030" in detail or "not granted" in detail:
+                    raise RuntimeError(self._v3_msg(45000030, detail, voice_type, resource)) from e
+                if e.code == 401:
+                    raise RuntimeError("API Key 不对、已禁用，或不属于当前项目") from e
+                raise RuntimeError("这个 API Key 没有调用权限" + (f"：{detail}" if detail else "")) from e
+            raise RuntimeError(f"火山引擎 HTTP {e.code}" + (f"：{detail}" if detail else "")) from e
         except urllib.error.URLError as e:
             raise RuntimeError(f"连不上火山引擎：{e.reason}") from e
 
         if len(audio) < 512:
-            raise RuntimeError("火山引擎 2.0 没返回音频")
+            raise RuntimeError("火山引擎没返回音频")
         out.write_bytes(bytes(audio))
         return str(out)
-
-    def _volc_v1(self, text: str, out: Path, appid: str, token: str, voice_type: str) -> str:
-        cluster = str((self.cfg.get("voice.volc", {}) or {}).get("cluster") or "volcano_tts").strip()
-
-        payload = {
-            "app": {"appid": appid, "token": token, "cluster": cluster},
-            "user": {"uid": "fangfang"},
-            "audio": {
-                "voice_type": voice_type,
-                "encoding": "mp3",
-                "speed_ratio": round(self._ratio_from_rate(self.cfg.get("voice.rate", "+0%")), 2),
-                "volume_ratio": 1.0,
-                "pitch_ratio": round(self._pitch_ratio(self.cfg.get("voice.pitch", "+0Hz")), 2),
-            },
-            "request": {
-                "reqid": str(uuid.uuid4()),
-                "text": text,
-                "text_type": "plain",
-                "operation": "query",
-                "with_frontend": 1,
-                "frontend_type": "unitTson",
-            },
-        }
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(VOLC_URL, data=body, method="POST")
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Authorization", f"Bearer;{token}")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            detail = ""
-            try:
-                j = json.loads(e.read().decode("utf-8", "replace"))
-                detail = f"（{j.get('code')}：{j.get('message') or j}）"
-            except Exception:
-                detail = ""
-            if e.code == 401:
-                raise RuntimeError(f"appid / access_token 不对{detail}") from e
-            if e.code == 403:
-                if "10029" in detail:
-                    raise RuntimeError(
-                        "appid 没被授权「语音合成大模型」（去控制台开通，"
-                        "或把音色换成 BV001_streaming）") from e
-                raise RuntimeError("appid 没被授权语音合成（去控制台开通并勾选应用）") from e
-            raise RuntimeError(f"火山引擎 HTTP {e.code}{detail}") from e
-        except urllib.error.URLError as e:
-            raise RuntimeError(f"连不上火山引擎：{e.reason}") from e
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:
-            raise RuntimeError(f"火山引擎返回了看不懂的内容：{raw[:200]!r}")
-        if not data.get("data"):
-            raise RuntimeError(
-                f"火山引擎报错 {data.get('code')}：{data.get('message') or data}")
-        out.write_bytes(base64.b64decode(data["data"]))
-        if out.stat().st_size < 512:
-            raise RuntimeError("火山引擎返回的音频是空的")
-        return str(out)
-
-    def volc_check(self) -> str:
-        """设置页用：合成一小段，把成功/失败原因说清楚。"""
-        try:
-            path = self.synthesize("这是小智的声音，测试一下。")
-            return f"可以了｜{path}"
-        except Exception as e:  # noqa: BLE001
-            return f"不行｜{e}"
-
 
     def _sapi(self, text: str, out: Path | None = None) -> str:
         """离线兜底：Windows 自带语音（很多精简版系统缺中文引擎，会直接报错）。"""

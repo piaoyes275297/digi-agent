@@ -2149,14 +2149,14 @@ class AgentApp:
             ent.pack(side="left", fill="x", expand=True, ipady=3)
             return ent
 
-        volc_appid_e = _volc_row("AppID", self.cfg.get("voice.volc.appid", ""))
-        volc_token_e = _volc_row("Token", self.cfg.get("voice.volc.access_token", ""), show="•")
-        show_token = tk.BooleanVar(value=False)
-        tk.Checkbutton(volc_box, text="显示 Token", variable=show_token, command=lambda: volc_token_e.configure(
-            show="" if show_token.get() else "•"), bg=BG, fg=MUTED, selectcolor=PANEL2,
+        volc_key_e = _volc_row("API Key", self.cfg.get("voice.volc.api_key", ""), show="•")
+        show_key = tk.BooleanVar(value=False)
+        tk.Checkbutton(volc_box, text="显示 API Key", variable=show_key, command=lambda: volc_key_e.configure(
+            show="" if show_key.get() else "•"), bg=BG, fg=MUTED, selectcolor=PANEL2,
             activebackground=BG, activeforeground=TEXT, font=self.font_small).pack(anchor="w", padx=14)
-        tk.Label(volc_box, text="豆包/小智同款音色必填：火山引擎控制台 → 语音技术 → 应用管理 里的 AppID 和 Access Token。"
-                                "填好选音色点「试听」验证；AppID 没被授权大模型音色时，控制台开通或把音色换成普通版。",
+        tk.Label(volc_box, text="新版豆包语音只用 API Key（不再用 AppID / Access Token）：控制台「API Key 管理」复制一个填上"
+                                "（console.volcengine.com/speech/new/setting/apikeys），并先在「开通管理」开通对应的语音合成模型。\n"
+                                "填好选音色点「试听」验证。",
                  bg=BG, fg=MUTED, font=self.font_small, wraplength=int(400 * self.scale),
                  justify="left").pack(anchor="w", padx=18, pady=(0, 2))
 
@@ -2214,8 +2214,7 @@ class AgentApp:
             self.cfg.set("voice.engine", eng)
             self.cfg.set("voice.rate", rbox.get())
             self.cfg.set("voice.pitch", pbox.get())
-            self.cfg.set("voice.volc.appid", volc_appid_e.get().strip())
-            self.cfg.set("voice.volc.access_token", volc_token_e.get().strip())
+            self.cfg.set("voice.volc.api_key", volc_key_e.get().strip())
             vid = _voice_id(vbox.get())
             if eng == "volc":
                 self.cfg.set("voice.volc.voice", vid)

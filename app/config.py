@@ -52,11 +52,9 @@ DEFAULTS: dict[str, Any] = {
         "speak_replies": True,
         "interrupt": True,
         "volc": {
-            "appid": "",
-            "access_token": "",
-            "cluster": "volcano_tts",
+            "api_key": "",           # 新版控制台（豆包语音）API Key：只需这一个，不再用 AppID + Access Token
             "voice": "zh_female_xiaohe_uranus_bigtts",
-            "resource_id": "",
+            "resource_id": "",       # 可选：留空按音色自动选（2.0 音色 seed-tts-2.0，1.0 音色 seed-tts-1.0）
         },
     },
     "stt": {

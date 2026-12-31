@@ -41,7 +41,7 @@
 4. 在底部输入框打字按 **Enter**，或点麦克风说话（`Ctrl+Space`）；也可以点快捷指令条：**今日简报 / 查资料 / 写材料 / 记台账 / 待办**。
 5. 右上角齿轮或 `Ctrl+,` 打开**设置**。
 
-> **本程序不包含任何账号与密钥**。要启用写材料后的落款、收发邮件、大模型对话与豆包语音，请对照 **`数字员工-授权与密钥配置图解.docx`** 在设置页填入工作邮箱授权码、DeepSeek API Key、火山引擎 AppID 与 Access Token。
+> **本程序不包含任何账号与密钥**。要启用写材料后的落款、收发邮件、大模型对话与豆包语音，请对照 **`数字员工-授权与密钥配置图解.docx`** 在设置页填入工作邮箱授权码、DeepSeek API Key、火山引擎 API Key。
 > 什么都不填也能用**本地模式**：资料检索问答、模板起草、台账、待办、简报、桌面操作。
 
 快捷键：`Enter` 发送 · `Ctrl+Space` 语音输入 · `Esc` 打断说话 · `Ctrl+,` 设置。
@@ -64,7 +64,7 @@
   - 改路径保存后自动在后台重建索引（两套索引分别在 `data\kb\` 与 `data\kb_personal\`）。
 - **大脑**：API 地址（默认 `https://api.deepseek.com/v1`，兼容 OpenAI 格式接口）、模型（默认 `deepseek-chat`）、API Key（也支持环境变量 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`）。
 - **看图识图（视觉模型）**：拍照 / 识别图片内容用的模型。单独填接口地址（OpenAI 兼容）、模型名、API Key，三项留空则沿用上面的「大脑」。主模型不支持看图时（如 DeepSeek 文本模型），说「打开摄像头看看，你看到什么」会提示到这里配置一个支持图片的模型——通义千问 VL（`https://dashscope.aliyuncs.com/compatible-mode/v1`，`qwen-vl-max` / `qwen-vl-plus`）、智谱 GLM-4V（`https://open.bigmodel.cn/api/paas/v4`，`glm-4v-flash` 免费 / `glm-4v-plus`）、豆包视觉（火山方舟 `https://ark.cn-beijing.volces.com/api/v3`）、硅基流动（`https://api.siliconflow.cn/v1`）、本机 Ollama（`http://localhost:11434/v1`）都行。
-- **声音**：引擎（火山豆包 / Edge / 本地语音）、音色、语速、音调；选火山豆包时出现 AppID 与 Token 输入框。
+- **声音**：引擎（火山豆包 / Edge / 本地语音）、音色、语速、音调；选火山豆包时出现 API Key 输入框。
 - **语音识别 / 界面**：识别语言、界面风格、总在最前、低功耗、每次启动是否完整觉醒。
 - **技能（Skills）**：「安装技能包…」（zip）/「从文件夹安装…」/「打开技能目录」；勾选框启用或停用，点「删除」卸载；保存后立即生效。
 - **更新**：开关「启动时自动检查新版本」「自动更新（下载安装并重启；关掉则只提示）」，点「检查更新」查看当前版本、下载或提示结果；配置在 `data\config.json` 的 `update` 段。
@@ -337,7 +337,7 @@ version: 1.0.0
 
 默认音色：火山引擎豆包「小何」女声（`zh_female_xiaohe_uranus_bigtts`，语音合成 2.0 接口），设置 → 声音里引擎显示 `DOUBAO`。
 
-- **主引擎**：火山引擎豆包（需要联网，在「设置 → 声音」里填入 AppID / Access Token，只存本机 `data\config.json`；获取方法见《数字员工-授权与密钥配置图解.docx》第四章）。2.0 音色走 `seed-tts-2.0` 资源，1.0 音色与自定义 cluster 在设置页或配置里切换。
+- **主引擎**：火山引擎豆包（需要联网，在「设置 → 声音」里填入 **API Key**，只存本机 `data\config.json`）。用的是**新版豆包语音控制台**的 API Key 鉴权（请求头 `X-Api-Key`），不再需要旧版的 AppID + Access Token：打开 `https://console.volcengine.com/speech/new/setting/apikeys`（API Key 管理）复制一个，先在「开通管理」开通对应的语音合成模型，再选音色点「试听」。2.0 音色（`*_uranus_bigtts`）自动走 `seed-tts-2.0`；1.0 音色（`*_moon_bigtts`）走 `seed-tts-1.0`，需在控制台另行开通 1.0 模型；也可在配置的 `voice.volc.resource_id` 里手动指定资源。
 - **自动兜底**：豆包连不上或未配置时 → Edge 神经语音「晓臻」→ Windows 本地语音（SAPI，离线）。
 - **语音输入**：走 Windows 内建 System.Speech 识别，不用云服务。
 
@@ -423,7 +423,7 @@ version: 1.0.0
 
 ## 安全与隐私
 
-- 本仓库**不包含任何凭据**；`data\` 已写入 `.gitignore`，设置页保存的邮箱授权码、API Key、AppID、Access Token 只存在本机 `data\config.json`。
+- 本仓库**不包含任何凭据**；`data\` 已写入 `.gitignore`，设置页保存的邮箱授权码、大模型 API Key、火山引擎 API Key 只存在本机 `data\config.json`。
 - 微信文件传输助手功能只通过 Windows UI Automation 读取「文件传输助手」窗口里可见的文字、并在其中发送文本，不读取微信数据库、不注入代码、不修改微信文件。为让微信 4.x 暴露控件树：检测到空壳树时会向运行中的微信进程（Weixin.dll）热写 1 个字节的 Qt 无障碍门控并回读校验（只写这 1 字节，不注入代码/不挂钩子，失败会写回原值；`wechat.hot_gate` 可关）；热激活不成时兜底在当前用户注册表写讲述人运行标记 `HKCU\Software\Microsoft\Narrator\NoRoam\RunningState=1`（`wechat.auto_marker` 可关）。
 - 资料库目录默认只读，所有产出落在 `data\outputs\`；除调用 DeepSeek 与火山语音、Edge 语音、音乐搜索等显式联网功能外，资料不会离开本机。
 - 需要分享或提交问题时，请先删除 `data\` 目录（内含本机配置、日志与索引缓存）。
