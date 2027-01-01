@@ -328,7 +328,7 @@ version: 1.0.0
 
 - 位置：工作资料库 `data\kb\`、个人资料库 `data\kb_personal\`，各自一套 `meta.json` 全量文件、`chunks.jsonl` 正文分段、`stats.json` 统计、`text_cache.json` 解析缓存，互不混库。
 - 检索：BM25（中文 bigram + 英文整词），标题 / 文件名命中加权，查询含年份时对同年资料加权；问「情况/成果/进展」自动优先总结、报告、汇总、名单类文档。
-- 重建：右键 →「重建资料索引（工作 + 个人）」或双击 `重建资料索引.bat`；增量模式只重新解析 mtime / size 变化的文件，已配置的个人资料库一并重建。
+- 重建：右键 →「重建资料索引（工作 + 个人）」或双击 `重建资料索引.bat`；两者走同一套逻辑，按「设置 → 资料库（工作 / 个人）」里配置的文件夹重建；增量模式只重新解析 mtime / size 变化的文件，已配置的个人资料库一并重建（命令行可加 `--force` 全量重抽正文、`--lib work|personal` 只建一个库）。
 - 解析：python-docx 之外用 zip + XML 读 docx，PyMuPDF 读 pdf（前 25 页），openpyxl / xlrd 读表格，python-pptx 读 pptx；旧版 `.doc / .wps / .et` 与纯扫描件仅保留文件名索引。
 
 ---

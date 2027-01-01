@@ -297,6 +297,13 @@ def query_terms(query: str) -> list[str]:
 
 class KB:
     def __init__(self, config=None, name: str = "work"):
+        if config is None:
+            # 没传配置时读 data/config.json，保证默认根目录与「设置」里一致（不再硬编码默认盘符路径）
+            try:
+                from .config import Config
+                config = Config()
+            except Exception:
+                config = None
         self.cfg = config
         self.name = name or "work"
         self.label = LIB_LABELS.get(self.name, self.name)

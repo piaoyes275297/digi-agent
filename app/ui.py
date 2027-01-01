@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
@@ -19,6 +20,8 @@ from . import persona, scheduler as scheduler_mod, skills as skills_mod, updater
 from .config import DEFAULT_AGENT_NAME, DEFAULT_KB_ROOT, DEFAULT_ORG
 from .orb import BrainOrb
 from .tts import EDGE_VOICES, ENGINES, VOLC_VOICES
+
+log = logging.getLogger("ui")
 
 BG = "#04070f"
 PANEL = "#070d15"
@@ -1421,12 +1424,20 @@ class AgentApp:
                         last[0] = now
                         self.q.put(("note", msg))
 
+                log.info("重建资料索引开始：工作=%s | 个人=%s",
+                         getattr(self.kb, "root", None),
+                         getattr(self.pkb, "root", None) if self.pkb is not None else "（未配置）")
                 st = self.kb.build(progress=prog)
+                log.info("工作资料库重建结果：root=%s files=%s docs=%s chunks=%s",
+                         st.get("root"), st.get("files"), st.get("docs_indexed"), st.get("chunks"))
                 self.q.put(("kb_done", st))
                 if self.pkb is not None and self.pkb.available:
                     st2 = self.pkb.build(progress=prog)
+                    log.info("个人资料库重建结果：root=%s files=%s docs=%s chunks=%s",
+                             st2.get("root"), st2.get("files"), st2.get("docs_indexed"), st2.get("chunks"))
                     self.q.put(("kb_done", st2))
             except Exception as e:  # noqa: BLE001
+                log.exception("重建资料索引失败")
                 self.q.put(("kb_err", str(e)))
 
         threading.Thread(target=work, name="kb", daemon=True).start()
